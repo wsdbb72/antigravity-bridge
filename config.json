@@ -1,0 +1,14 @@
+{
+  "default_model": "deepseek-v4.1-flash",
+  "fallback_models": [
+    "glm-5.3-flash",
+    "kimi-k3"
+  ],
+  "network_retries": 2,
+  "network_backoff_seconds": [
+    3,
+    8
+  ],
+  "overload_retry_delay_seconds": 5,
+  "rate_limit_memory_minutes": 10
+}
