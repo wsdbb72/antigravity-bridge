@@ -35,10 +35,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.6.3"
+SERVER_VERSION = "2.7.0"
 CODEBUDDY_BIN = "codebuddy"
 # GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
 # be absent from PATH: fall back to the well-known install locations.
@@ -85,7 +87,52 @@ NETWORK_SIGNS = ("connection refused", "connection reset", "connection closed",
                  "网络连接", "网络错误", "网络异常", "检查网络", "连接失败",
                  "连接超时", "断网")
 
-RATE_LIMIT_MEMORY = {}  # model_id -> monotonic timestamp of last rate limit
+RATE_LIMIT_MEMORY = {}  # model_id -> Unix epoch seconds when the rate limit expires
+
+# e.g. "将在 2026-12-20 20:29:25 UTC+8 重置"; supports UTC / UTC+08 / UTC-5 /
+# UTC+8:00 as well as bare +08:00 / Z offsets.
+_RATE_LIMIT_RESET_RE = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.\d+)?\s*"
+    r"(?:(?:UTC|GMT)(?:\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?|([+-])(\d{2}):?(\d{2})|Z)"
+)
+
+
+def parse_rate_limit_reset(text):
+    """Extract the 429 reset time from CLI error text and return Unix epoch
+    seconds (float), or None when absent/unparseable. The returned timestamp
+    may already be in the past; callers decide the fallback policy."""
+    if not text:
+        return None
+    for m in _RATE_LIMIT_RESET_RE.finditer(str(text)):
+        year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+        sign = m.group(7) or m.group(10)
+        off_h = m.group(8) or m.group(11) or 0
+        off_m = m.group(9) or m.group(12) or 0
+        off_h, off_m = int(off_h), int(off_m)
+        if off_h > 23 or off_m > 59:
+            continue
+        delta = timedelta(hours=off_h, minutes=off_m)
+        tz = timezone(delta if sign != "-" else -delta)
+        try:
+            return datetime(year, month, day, hour, minute, second, tzinfo=tz).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _remember_rate_limit(rl_key, result, ttl_seconds):
+    """Store the rate-limit expiry for `rl_key`: use the reset time parsed
+    from the error text when it is in the future, otherwise fall back to TTL."""
+    if not rl_key:
+        return
+    now = time.time()
+    text = " ".join(str(result.get(k) or "") for k in ("message", "result"))
+    reset_at = parse_rate_limit_reset(text)
+    if reset_at is not None and reset_at > now:
+        RATE_LIMIT_MEMORY[rl_key] = reset_at
+    else:
+        RATE_LIMIT_MEMORY[rl_key] = now + ttl_seconds
 
 # ---------------------------------------------------------------- config ---
 
@@ -360,6 +407,159 @@ def save_report(text, task_type):
 
 # ------------------------------------------------------------- execution ---
 
+
+def _collect_json_values(obj, keys, acc):
+    """Recursively collect non-empty string values for the given keys."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in keys and isinstance(v, str) and v.strip():
+                acc.append(v.strip())
+            else:
+                _collect_json_values(v, keys, acc)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_json_values(v, keys, acc)
+
+
+def _parse_output(out, err, returncode, executor="codebuddy", lenient=False):
+    """Parse CLI output (opencode NDJSON / codebuddy JSON / plain text).
+    Returns (result_text, is_error, session_id). When lenient=True (timeout
+    path), malformed/truncated lines are skipped and text/session ids are
+    recovered from a partially received event stream."""
+    out = (out or "").strip()
+    err = (err or "").strip()
+
+    # 1) NDJSON event stream (opencode --format json): every line is JSON
+    ndjson = None
+    if out.lstrip().startswith("{"):
+        events, ok = [], True
+        for ln in out.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                events.append(json.loads(ln))
+            except Exception:
+                if lenient:
+                    continue
+                ok = False
+                break
+        if ok and events:
+            ndjson = events
+
+    parsed = None
+    if ndjson is None:
+        try:
+            parsed = json.loads(out)
+        except Exception:
+            pass
+
+    sid_keys = ("sessionID", "session_id", "sessionId")
+    if ndjson is not None:
+        # Defensive extraction: opencode's NDJSON events nest payloads (e.g.
+        # {"type":"text","part":{"text":...}}), so scan recursively for
+        # session ids and text values anywhere in the event stream.
+        session_id = None
+        texts = []
+        sid_acc = []
+        _collect_json_values(ndjson, sid_keys, sid_acc)
+        if sid_acc:
+            session_id = sid_acc[0]
+        _collect_json_values(ndjson, ("text",), texts)
+        result_text = "\n".join(texts) if texts else (out or err or "(no output)")
+        is_error = returncode != 0
+    elif isinstance(parsed, list):
+        # codebuddy --output-format json emits an event stream array;
+        # extract only the final "result" event.
+        result_text, is_error, session_id = None, returncode != 0, None
+        for ev in reversed(parsed):
+            if isinstance(ev, dict) and ev.get("type") == "result":
+                result_text = ev.get("result")
+                is_error = bool(ev.get("is_error"))
+                session_id = ev.get("session_id")
+                break
+        if result_text is None:
+            result_text = out or err or "(no output)"
+    elif isinstance(parsed, dict):
+        result_text = parsed.get("result") or parsed.get("resultText") or json.dumps(parsed, ensure_ascii=False)
+        is_error = parsed.get("is_error") or parsed.get("isError") or False
+        session_id = parsed.get("session_id") or parsed.get("sessionId")
+    else:
+        result_text = out or err or "(no output)"
+        is_error = returncode != 0
+        session_id = None
+
+    if lenient:
+        # Recover a session id from truncated JSON/NDJSON even if it did not
+        # parse as a complete document.
+        if not session_id:
+            m = re.search(r'"(?:sessionID|session_id|sessionId)"\s*:\s*"([^"]+)"', out)
+            if m:
+                session_id = m.group(1)
+        # Recover text payloads from a truncated codebuddy/opencode JSON blob.
+        if result_text == (out or err or "(no output)") and out.lstrip()[:1] in ("{", "["):
+            texts = []
+            for key in ("text", "result"):
+                for m in re.finditer(r'"%s"\s*:\s*("(?:[^"\\]|\\.)*")' % key, out):
+                    try:
+                        val = json.loads(m.group(1))
+                    except Exception:
+                        continue
+                    if isinstance(val, str) and val.strip():
+                        texts.append(val.strip())
+                if texts:
+                    break
+            if texts:
+                result_text = "\n".join(texts)
+    return result_text, is_error, session_id
+
+
+def _kill_process_tree(proc):
+    # kill the whole process group: the CLI spawns grandchildren that a
+    # plain proc.kill() would leave behind, still burning CPU/tokens
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _timeout_result(timeout, started, proc, out, err, executor):
+    """Build the timeout result, preserving any partially received output and
+    session id so the planner can resume / inspect progress."""
+    try:
+        proc_returncode = getattr(proc, "returncode", None)
+    except Exception:
+        proc_returncode = None
+    partial_text, _, session_id = _parse_output(
+        out, err, proc_returncode if proc_returncode is not None else -1,
+        executor=executor, lenient=True)
+    partial_text = (partial_text or "").strip()
+    if partial_text == "(no output)":
+        partial_text = ""
+    message = (
+        "Task did not finish within %ds. The CLI process tree was terminated. "
+        "Split the task into smaller steps, or increase timeout_seconds (max 1800)."
+        % timeout
+    )
+    if partial_text:
+        result_text = (
+            message + "\n\n[超时前已捕获的部分输出]\n" + partial_text
+        )
+    else:
+        result_text = message + "\n\n[超时前没有捕获到任何部分输出]"
+    return {
+        "status": "timeout",
+        "duration_seconds": round(time.time() - started),
+        "message": message,
+        "session_id": session_id,
+        "result": result_text,
+        "partial_output": partial_text,
+    }
+
+
 def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebuddy"):
     started = time.time()
     if executor == "opencode":
@@ -407,119 +607,84 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
     except PermissionError:
         return {"status": "error", "message": "repo_path is not accessible: %s" % repo_path}
 
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # kill the whole process group: the CLI spawns grandchildren that a
-        # plain proc.kill() would leave behind, still burning CPU/tokens
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except Exception:
+    out_chunks, err_chunks = [], []
+    stream_mode = (getattr(proc, "stdout", None) is not None and
+                   hasattr(proc, "wait"))
+    if stream_mode:
+        def _drain(stream, chunks):
             try:
-                proc.kill()
+                for line in iter(stream.readline, ""):
+                    chunks.append(line)
             except Exception:
                 pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        out_thread = threading.Thread(
+            target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+        err_thread = threading.Thread(
+            target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+        out_thread.start()
+        err_thread.start()
         try:
-            proc.communicate(timeout=5)
-        except Exception:
-            pass
-        return {
-            "status": "timeout",
-            "duration_seconds": round(time.time() - started),
-            "message": (
-                "Task did not finish within %ds. The CLI process tree was terminated. "
-                "Split the task into smaller steps, or increase timeout_seconds (max 540)."
-                % timeout
-            ),
-        }
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            out_thread.join(timeout=2)
+            err_thread.join(timeout=2)
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            return _timeout_result(
+                timeout, started, proc,
+                "".join(out_chunks), "".join(err_chunks), executor)
+        out_thread.join(timeout=2)  # short join avoids hanging on inherited pipes
+        err_thread.join(timeout=2)
+        out = "".join(out_chunks)
+        err = "".join(err_chunks)
+    else:
+        # Legacy/mock Popen without line-readable pipes: fall back to communicate.
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc)
+            out = ""
+            err = ""
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            return _timeout_result(timeout, started, proc, out, err, executor)
 
     duration = round(time.time() - started)
     out = (out or "").strip()
     err = (err or "").strip()
 
-    # 1) NDJSON event stream (opencode --format json): every line is JSON
-    ndjson = None
-    if out.lstrip().startswith("{"):
-        events, ok = [], True
-        for ln in out.splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            try:
-                events.append(json.loads(ln))
-            except Exception:
-                ok = False
-                break
-        if ok and events:
-            ndjson = events
+    result_text, is_error, session_id = _parse_output(
+        out, err, proc.returncode, executor=executor, lenient=False)
 
-    parsed = None
-    if ndjson is None:
-        try:
-            parsed = json.loads(out)
-        except Exception:
-            pass
-
-    if ndjson is not None:
-        # Defensive extraction: opencode's NDJSON events nest payloads (e.g.
-        # {"type":"text","part":{"text":...}}), so scan recursively for
-        # session ids and text values anywhere in the event stream.
-        session_id = None
-        texts = []
-
-        def _collect(obj, keys, acc):
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    if k in keys and isinstance(v, str) and v.strip():
-                        acc.append(v.strip())
-                    else:
-                        _collect(v, keys, acc)
-            elif isinstance(obj, list):
-                for v in obj:
-                    _collect(v, keys, acc)
-
-        sid_acc = []
-        _collect(ndjson, ("sessionID", "session_id", "sessionId"), sid_acc)
-        if sid_acc:
-            session_id = sid_acc[0]
-        _collect(ndjson, ("text",), texts)
-        result_text = "\n".join(texts) if texts else (out or err or "(no output)")
-        is_error = proc.returncode != 0
-    elif isinstance(parsed, list):
-        # codebuddy --output-format json emits an event stream array;
-        # extract only the final "result" event.
-        result_text, is_error, session_id = None, proc.returncode != 0, None
-        for ev in reversed(parsed):
-            if isinstance(ev, dict) and ev.get("type") == "result":
-                result_text = ev.get("result")
-                is_error = bool(ev.get("is_error"))
-                session_id = ev.get("session_id")
-                break
-        if result_text is None:
-            result_text = out or err or "(no output)"
-    elif isinstance(parsed, dict):
-        result_text = parsed.get("result") or parsed.get("resultText") or json.dumps(parsed, ensure_ascii=False)
-        is_error = parsed.get("is_error") or parsed.get("isError") or False
-        session_id = parsed.get("session_id") or parsed.get("sessionId")
-    else:
-        result_text = out or err or "(no output)"
-        is_error = proc.returncode != 0
-        session_id = None
-
-    # auth prompt can surface on stderr when JSON parsing fails entirely
-    combined = (result_text + "\n" + err).lower()
-    auth_signs = ("authentication required", "/login", "not authenticated",
-                  "not logged in", "api key required", "no api key",
-                  "invalid api key", "unauthorized")
-    if any(s in combined for s in auth_signs):
-        how = ("请在终端运行 `opencode auth login` 选择服务商并填入 API key。"
-               if executor == "opencode"
-               else "请在终端运行 `codebuddy` 进入交互模式后执行 /login 完成认证。")
-        return {
-            "status": "auth_required",
-            "duration_seconds": duration,
-            "message": "%s CLI 未登录或凭据无效。%s" % (executor, how),
-        }
+    # auth prompt can surface on stderr when JSON parsing fails entirely;
+    # only trust auth keywords on error exits or short outputs, otherwise a
+    # successful task that merely reads/mentions auth strings in source code
+    # (e.g. "/login", "unauthorized") would be misreported as auth_required.
+    if is_error or proc.returncode != 0 or len(result_text) < 400:
+        combined = (result_text + "\n" + err).lower()
+        auth_signs = ("authentication required", "/login", "not authenticated",
+                      "not logged in", "api key required", "no api key",
+                      "invalid api key", "unauthorized")
+        if any(s in combined for s in auth_signs):
+            how = ("请在终端运行 `opencode auth login` 选择服务商并填入 API key。"
+                   if executor == "opencode"
+                   else "请在终端运行 `codebuddy` 进入交互模式后执行 /login 完成认证。")
+            return {
+                "status": "auth_required",
+                "duration_seconds": duration,
+                "message": "%s CLI 未登录或凭据无效。%s" % (executor, how),
+            }
 
     return {
         "status": "error" if is_error else "done",
@@ -587,7 +752,8 @@ CLASSIFY_PROMPT = (
     "只回答一个词，不要任何其他内容：\n"
     "- code：需要写代码、改代码、审代码、跑构建或测试等编码工作\n"
     "- general：查资料、总结、写文档、分析对比等非编码工作\n"
-    "- free：格式转换、简单脚本执行、机械改写等免费模型即可胜任的无脑活\n\n"
+    "- free：仅限纯文本产出任务（翻译、格式转换、总结、机械改写等无需动文件的活）；"
+    "凡是需要创建或修改文件、执行命令的任务一律不得判 free，应判 code 或 general\n\n"
     "声明类型：{declared}\n"
     "指令：{instruction}"
 )
@@ -643,10 +809,10 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
         model = cfg.get("opencode_default_model" if executor == "opencode" else "default_model")
     skipped_primary = None
     ttl = float(cfg.get("rate_limit_memory_minutes", 10)) * 60
-    now = time.monotonic()
+    now = time.time()
     rl_key = "%s:%s" % (executor, model) if model else None
-    # prune stale rate-limit memory entries
-    for m in [m for m, t in RATE_LIMIT_MEMORY.items() if now - t >= ttl]:
+    # prune expired rate-limit memory entries
+    for m in [m for m, exp in RATE_LIMIT_MEMORY.items() if exp <= now]:
         del RATE_LIMIT_MEMORY[m]
     if rl_key and rl_key in RATE_LIMIT_MEMORY:
         chain_all = fallback_chain if fallback_chain is not None else cfg.get(
@@ -668,6 +834,7 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
         "opencode_fallback_models" if executor == "opencode" else "fallback_models", [])
     chain = [m for m in full_chain if m != model]
     resume_active = resume
+    last_session_id = None
     result = None
 
     while True:
@@ -679,10 +846,14 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
                 "message": ("Time budget exhausted during recovery attempts (%d tries done). "
                             "Split the task into smaller steps or increase timeout_seconds." % len(attempts)),
             }
+            if last_session_id:
+                result["session_id"] = last_session_id
             break
 
         result = _run_once(prompt, repo_path, remaining, model, resume=resume_active,
                            executor=executor)
+        if result.get("session_id"):
+            last_session_id = result["session_id"]
         kind = _classify(result)
         attempts.append({
             "model": model,
@@ -696,16 +867,16 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
             # reason): drop it and retry once as a fresh session.
             resume_active = None
             if kind != "auth":
-                if rl_key and kind in ("rate_limit_hard", "rate_limit_soft"):
-                    RATE_LIMIT_MEMORY[rl_key] = time.monotonic()
+                if kind in ("rate_limit_hard", "rate_limit_soft"):
+                    _remember_rate_limit(rl_key, result, ttl)
                 continue
 
         if kind is None:
             break  # success
         if kind == "auth":
             break
-        if rl_key and kind in ("rate_limit_hard", "rate_limit_soft"):
-            RATE_LIMIT_MEMORY[rl_key] = time.monotonic()
+        if kind in ("rate_limit_hard", "rate_limit_soft"):
+            _remember_rate_limit(rl_key, result, ttl)
         if kind == "rate_limit_hard":
             if chain:
                 model = chain.pop(0)
@@ -739,6 +910,13 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
         break  # other / hung
 
     result["executor"] = executor
+    # On timeout, surface the session id so the planner can resume the same
+    # session and continue from the partially captured progress.
+    if result.get("status") == "timeout":
+        if result.get("session_id"):
+            result["resume_session"] = result["session_id"]
+        elif resume:
+            result.setdefault("resume_session", resume)
     # Always surface the model that actually ran, even on a clean first-attempt
     # success (attempts is only attached when recovery happened), so the
     # planner can audit the routing against `routed_by` and the ledger.
@@ -867,7 +1045,7 @@ TOOLS = [
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Max execution time in seconds (default 480, max 540).",
+                    "description": "Max execution time in seconds (default 600, max 1800).",
                 },
                 "executor": {
                     "type": "string",
@@ -1030,9 +1208,16 @@ def tool_set_models(args):
 
 def tool_get_models():
     cfg = load_config()
-    ttl = float(cfg.get("rate_limit_memory_minutes", 10)) * 60
-    now = time.monotonic()
-    limited = [m for m, t in RATE_LIMIT_MEMORY.items() if now - t < ttl]
+    now = time.time()
+    limited = []
+    for m, exp in list(RATE_LIMIT_MEMORY.items()):
+        if exp <= now:
+            del RATE_LIMIT_MEMORY[m]
+        else:
+            limited.append({
+                "model": m,
+                "remaining_minutes": round(max(exp - now, 0) / 60.0, 1),
+            })
     return {
         "executor": cfg.get("executor", "codebuddy"),
         "config": cfg,
@@ -1053,7 +1238,7 @@ def handle_call(name, args):
         instruction = (args.get("instruction") or "").strip()
         if not instruction:
             raise ValueError("instruction 不能为空")
-        timeout = min(int(args.get("timeout_seconds", 480)), 540)
+        timeout = min(int(args.get("timeout_seconds", 600)), 1800)
         prompt = compose_prompt(args["type"], instruction)
         cfg = load_config()
         executor = args.get("executor") or cfg.get("executor") or "codebuddy"
@@ -1079,10 +1264,17 @@ def handle_call(name, args):
                         min(int(cfg.get("opencode_classify_timeout_seconds", 60)), max(timeout // 4, 20)),
                         repo_path)
                 if verdict in ("code", "general", "free"):
-                    model = slots.get(verdict)
+                    if verdict == "free" and args["type"] in ("write_code", "review_code"):
+                        # free-slot guard: never let auto-classification send code
+                        # work to the zero-cost slot; force it onto the code slot
+                        model = slots.get("code")
+                        routed_by = "classifier:free->code"
+                    else:
+                        model = slots.get(verdict)
+                        routed_by = "classifier:%s" % verdict
                 else:
                     model = slots.get(declared) or cfg.get("opencode_default_model")
-                routed_by = "classifier:%s" % verdict if verdict else "declared:%s" % declared
+                    routed_by = "declared:%s" % declared
         else:
             model = model_arg
         resume = args.get("resume_session")

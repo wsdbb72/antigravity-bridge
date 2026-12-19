@@ -5,6 +5,10 @@ never touches the real config / ledger / reports. Exit code 1 on failure."""
 import json, os, sys, types, unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bridge_server as B
+import datetime, time
+
+_REAL_RUN_ONCE = B._run_once
+_REAL_OPENCODE_BIN = B._opencode_bin
 
 # --- 0. isolation: never touch the real config / ledger / reports ---
 import os, shutil, tempfile
@@ -160,12 +164,26 @@ check("cls verdict code overrides declared", r1 == slots.get("code"), (r1, slots
 check("result carries model actually used", r_cls.get("model") == slots.get("code"), r_cls.get("model"))
 check("result carries routed_by", r_cls.get("routed_by") == "classifier:code", r_cls.get("routed_by"))
 
-# declared write_code, classifier says free -> executed on free slot
+# declared write_code/review_code, classifier says free -> guard forces code slot
 fake_slot.next_answer = "free"
 r = B.handle_call("workbuddy_run_task", {"type": "write_code", "repo_path": "/tmp",
                   "instruction": "x", "executor": "opencode"})
+check("free guard forces write_code to code slot", seen[-1] == slots.get("code"), (seen[-1], slots))
+check("free guard routed_by recorded", r.get("routed_by") == "classifier:free->code", r.get("routed_by"))
+r = B.handle_call("workbuddy_run_task", {"type": "review_code", "repo_path": "/tmp",
+                  "instruction": "x", "executor": "opencode"})
+check("free guard forces review_code to code slot", seen[-1] == slots.get("code"), (seen[-1], slots))
+check("free guard review routed_by", r.get("routed_by") == "classifier:free->code", r.get("routed_by"))
+# declared general, classifier says free -> still allowed on free slot
+r = B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/tmp",
+                  "instruction": "x", "executor": "opencode"})
 check("cls verdict free executes on free slot", seen[-1] == slots.get("free"), (seen[-1], slots))
 check("cls routed_by recorded", r.get("routed_by") == "classifier:free", r.get("routed_by"))
+# explicit model="free" bypasses the guard even for write_code
+r = B.handle_call("workbuddy_run_task", {"type": "write_code", "repo_path": "/tmp",
+                  "instruction": "x", "executor": "opencode", "model": "free"})
+check("explicit free bypasses guard", seen[-1] == slots.get("free"), (seen[-1], slots))
+check("explicit free routed_by explicit", r.get("routed_by") == "explicit", r.get("routed_by"))
 
 # classifier answers garbage -> fallback to declared slot
 fake_slot.next_answer = "我不知道"
@@ -198,6 +216,105 @@ try:
     check("set_models rejects bad slot key", False)
 except ValueError:
     check("set_models rejects bad slot key", True)
+
+# --- 8. v2.7.0: timeout default 600 / max 1800 ---
+run_tool = next(t for t in B.TOOLS if t.get("name") == "workbuddy_run_task")
+ts_desc = run_tool["inputSchema"]["properties"]["timeout_seconds"]["description"]
+check("timeout schema default 600", "default 600" in ts_desc, ts_desc)
+check("timeout schema max 1800", "max 1800" in ts_desc, ts_desc)
+
+seen_timeouts = []
+orig_run_task = B.run_task
+def fake_run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
+                  resume=None, executor="codebuddy"):
+    seen_timeouts.append(timeout)
+    return {"status": "done", "result": "ok", "session_id": None}
+orig_save_report = B.save_report
+B.run_task = fake_run_task
+B.save_report = lambda *a, **k: None
+r = B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/tmp",
+                  "instruction": "x", "executor": "codebuddy"})
+check("handle_call default timeout 600", seen_timeouts[-1] == 600, seen_timeouts)
+r = B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/tmp",
+                  "instruction": "x", "executor": "codebuddy", "timeout_seconds": 9999})
+check("handle_call clamps timeout 1800", seen_timeouts[-1] == 1800, seen_timeouts)
+B.run_task = orig_run_task
+B.save_report = orig_save_report
+
+# --- 9. v2.7.0: 429 reset time parsing + rate-limit memory ---
+tz_utc = datetime.timezone.utc
+p1 = B.parse_rate_limit_reset("将在 2026-12-20 20:29:25 UTC+8 重置")
+exp1 = datetime.datetime(2026, 12, 20, 12, 29, 25, tzinfo=tz_utc).timestamp()
+check("reset parse UTC+8", p1 is not None and abs(p1 - exp1) < 1, p1)
+p2 = B.parse_rate_limit_reset("limit resets at 2026-12-20 20:29:25 UTC")
+exp2 = datetime.datetime(2026, 12, 20, 20, 29, 25, tzinfo=tz_utc).timestamp()
+check("reset parse UTC", p2 is not None and abs(p2 - exp2) < 1, p2)
+p3 = B.parse_rate_limit_reset("2026-12-20 20:29:25 UTC-5")
+exp3 = datetime.datetime(2026, 12, 21, 1, 29, 25, tzinfo=tz_utc).timestamp()
+check("reset parse UTC-5", p3 is not None and abs(p3 - exp3) < 1, p3)
+check("reset parse invalid -> None", B.parse_rate_limit_reset("not a reset time") is None)
+
+B.RATE_LIMIT_MEMORY.clear()
+future = (datetime.datetime.now(tz_utc) + datetime.timedelta(hours=2)).replace(microsecond=0)
+B._remember_rate_limit("opencode:future-model",
+                       {"message": "429 将在 %s UTC 重置" % future.strftime("%Y-%m-%d %H:%M:%S")},
+                       9999)
+check("rl memory uses future reset time",
+      abs(B.RATE_LIMIT_MEMORY.get("opencode:future-model", 0) - future.timestamp()) < 2,
+      B.RATE_LIMIT_MEMORY)
+t0 = time.time()
+B._remember_rate_limit("opencode:past-model",
+                       {"message": "429 将在 2000-01-01 00:00:00 UTC 重置"}, 60)
+check("rl memory past reset falls back TTL",
+      t0 + 60 <= B.RATE_LIMIT_MEMORY.get("opencode:past-model", 0) <= time.time() + 60,
+      B.RATE_LIMIT_MEMORY)
+t0 = time.time()
+B._remember_rate_limit("opencode:no-reset-model", {"result": "rate limit exceeded"}, 120)
+check("rl memory no reset falls back TTL",
+      t0 + 120 <= B.RATE_LIMIT_MEMORY.get("opencode:no-reset-model", 0) <= time.time() + 120,
+      B.RATE_LIMIT_MEMORY)
+B.tool_get_models()  # prunes expired entries
+gm = B.tool_get_models()
+entry = next((e for e in gm.get("recently_rate_limited", [])
+              if e.get("model") == "opencode:future-model"), None)
+check("get_models recently_rate_limited has model/remaining",
+      isinstance(entry, dict) and "remaining_minutes" in entry
+      and entry.get("model") == "opencode:future-model", gm.get("recently_rate_limited"))
+B.RATE_LIMIT_MEMORY.clear()
+
+# --- 10. v2.7.0: timeout preserves partial output + session_id ---
+script_path = os.path.join(_TMP, "fake_opencode_timeout.py")
+with open(script_path, "w", encoding="utf-8") as f:
+    f.write(
+        "#!/usr/bin/env python3\n"
+        "import json, time\n"
+        "print(json.dumps({'type':'step_start','sessionID':'ses_timeout1','parts':[]}), flush=True)\n"
+        "print(json.dumps({'type':'text','text':'部分输出内容：已定位问题'}), flush=True)\n"
+        "time.sleep(30)\n"
+    )
+os.chmod(script_path, 0o755)
+B._opencode_bin = lambda: script_path
+B.subprocess.Popen = orig_popen
+r = _REAL_RUN_ONCE("hi", _TMP, 1, model=None, executor="opencode")
+check("timeout status", r.get("status") == "timeout", r)
+check("timeout session_id extracted", r.get("session_id") == "ses_timeout1", r)
+check("timeout partial output preserved",
+      "部分输出内容" in (r.get("partial_output") or "")
+      and "部分输出内容" in (r.get("result") or ""), r)
+check("timeout message mentions max 1800", "(max 1800)" in (r.get("message") or ""), r.get("message"))
+
+# --- 11. v2.7.0: auth keyword false-positive guard on long success output ---
+long_text = ("评审结论：/login 与 unauthorized 只是文档中的示例说明。" * 30)
+ndjson_long = "\n".join([
+    json.dumps({"type": "step_start", "sessionID": "ses_long1", "parts": []}),
+    json.dumps({"type": "text", "text": long_text}),
+])
+B.subprocess.Popen = lambda cmd, **kw: FakeProc(ndjson_long, "", 0)
+r = _REAL_RUN_ONCE("hi", "/tmp", 60, model=None, executor="opencode")
+B.subprocess.Popen = orig_popen
+check("long success with /login not auth_required",
+      r.get("status") == "done" and r.get("session_id") == "ses_long1", r)
+check("long success unauthorized not auth_required", "unauthorized" in (r.get("result") or ""), r)
 
 print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))
 for f in FAIL: print("  FAIL:", f)

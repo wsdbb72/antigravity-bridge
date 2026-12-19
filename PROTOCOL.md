@@ -1,4 +1,4 @@
-# WorkBuddy Bridge（CLI 模式，v2.6）
+# WorkBuddy Bridge（CLI 模式，v2.7）
 
 Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，双执行器可选）
 
@@ -129,7 +129,7 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 
 ## 超时与安全
 
-- 单次工具调用最长 540s（默认 480s）；超时会返回提示而非挂死，建议拆小任务或调大 timeout
+- 单次工具调用最长 1800s（默认 600s）；超时会返回提示而非挂死，建议拆小任务或调大 timeout
 - `-y` 跳过常规权限确认（无头模式必需）；高危操作仍会拦截
 - 仅在可信本机环境使用；instruction 来自 Antigravity 模型，注意不要把敏感凭据目录作为 repo_path
 
@@ -147,3 +147,4 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.6.1：**修复 MCP 协议参数字段**——规范中 `tools/call` 的参数字段是 `arguments`，桥原先只读 `args`，导致真实客户端（Antigravity）的每次调用都收到空参数并报 `KeyError: 'repo_path'`。现优先读 `arguments` 并兼容 `args`。（此前自测直接调函数绕过了协议层，所以没暴露）
 - v2.6.2：**修复子进程挂死**——执行器 CLI 继承了桥的 stdin（即 MCP 持久连接，永不关闭），`opencode run` 在其中等待 EOF 而永久挂起。所有 CLI 子进程改为 `stdin=DEVNULL`。用「stdin 全程保持开启」的忠实模拟复现并验证修复（7.4s 完成）
 - v2.6.3：复检加固——① `opencode models` 查询同样断开 stdin（避免吞掉 MCP 流中的协议报文）；② codebuddy 二进制增加兜底路径 `~/.local/bin/codebuddy`（图形应用启动的桥不加载 `~/.zshrc`，PATH 中没有该目录时会误报“CLI 未安装”）；③ 返回值始终携带实际使用的 `model`（此前仅在发生回退/重试时才带 `attempts`，一次成功时无法审计用了哪个模型）；④ 回归测试与 E2E 脚本纳入仓库 `tests/`，测试与真实配置/台账/报告完全隔离。在「精简 PATH + 系统 Python 3.9」的图形应用环境下双执行器真实 E2E 通过，41 项回归全过
+- v2.7.0：超时与限流健壮性——① 超时默认值 600s、上限 1800s（schema 与 handle_call 同步）；② 429 错误文本解析重置时间（支持 UTC+8 / UTC / UTC-5 等），限流记忆使用未来重置时刻、过期或无重置时回退 TTL，`get_models` 返回剩余分钟数；③ free 槽护栏：预分类为 free 但声明 write_code/review_code 时强制改走 code 槽（`routed_by=classifier:free->code`），显式 `model="free"` 仍尊重 free 槽；④ 超时保留已捕获的部分输出并提取 `session_id` 以便续用；⑤ 修复长成功输出中 `/login`、`unauthorized` 等认证关键词的误判（仅在错误退出或短输出时识别为 auth_required）
