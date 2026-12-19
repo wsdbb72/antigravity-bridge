@@ -53,6 +53,9 @@ DEFAULT_CONFIG = {
     # opencode has its own model namespace (provider/model); per-executor defaults
     "opencode_default_model": None,
     "opencode_fallback_models": [],
+    # opencode task-slot routing: code = write_code/review_code, general = the rest,
+    # free = zero-cost models reachable via model="free"
+    "opencode_model_slots": {},
     "network_retries": 2,
     "network_backoff_seconds": [3, 8],
     "overload_retry_delay_seconds": 5,
@@ -223,6 +226,10 @@ def _opencode_models():
         return []
 
 
+OPENCODE_FREE_ALIASES = ("free", "freemodel", "免费", "零成本", "零成本槽", "免费槽")
+OPENCODE_SLOT_KEYS = ("code", "general", "free")
+
+
 def resolve_opencode_model(model):
     """Resolve a nickname to opencode's provider/model id.
     Strategy (in order):
@@ -232,12 +239,16 @@ def resolve_opencode_model(model):
          opencode-go gateway hosts the same model names as the codebuddy
          channel (opencode-go/deepseek-v4.1-flash, ...)
       3. provider aliases (claude -> anthropic/..., gpt -> openai/...)
-      4. fuzzy single match on the live list; otherwise passthrough"""
+      4. free-slot aliases (model="free" -> the configured zero-cost slot)
+      5. fuzzy single match on the live list; otherwise passthrough"""
     if not model:
         return None
     m = model.strip()
     if "/" in m:
         return m
+    n = m.translate(_NORM_TRANS).lower()
+    if n in OPENCODE_FREE_ALIASES:
+        return (load_config().get("opencode_model_slots") or {}).get("free") or m
     models = _opencode_models()
     canonical = resolve_model(m)
     if canonical:
@@ -793,8 +804,8 @@ TOOLS = [
                     "description": (
                         "Executor model; nicknames/aliases are auto-resolved per executor "
                         "(ds, dsv41flash, glm, kimi, ... for codebuddy; claude, gpt, "
-                        "gemini, ... for opencode). Omit or 'auto' to use the configured "
-                        "default model of the selected executor."
+                        "gemini, ... for opencode; 'free' = zero-cost slot). Omit or 'auto' "
+                        "to use the slot/default model for the task type."
                     ),
                 },
                 "resume_session": {
@@ -845,6 +856,20 @@ TOOLS = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "New ordered rate-limit fallback chain for the selected executor. Omit to keep current.",
+                },
+                "opencode_slots": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "description": "Model for write_code/review_code subtasks."},
+                        "general": {"type": "string", "description": "Model for non-coding chores (research, summaries, long docs)."},
+                        "free": {"type": "string", "description": "Zero-cost model; reachable via model='free'."},
+                    },
+                    "description": (
+                        "opencode task-slot routing (applies when executor is opencode). "
+                        "With no model given, write_code/review_code use the 'code' slot "
+                        "and general uses the 'general' slot; model='free' always picks "
+                        "the 'free' slot."
+                    ),
                 },
             },
         },
@@ -905,6 +930,17 @@ def tool_set_models(args):
             raise ValueError("fallback_models 不能为空——清空回退链会让限流时无路可退")
         cfg[chain_key] = chain
         changed.append("%s=%s" % (chain_key, chain))
+    if args.get("opencode_slots") is not None:
+        slots_in = args["opencode_slots"]
+        if not isinstance(slots_in, dict):
+            raise ValueError("opencode_slots 必须是对象，键为 code/general/free")
+        slots = dict(cfg.get("opencode_model_slots") or {})
+        for k, v in slots_in.items():
+            if k not in OPENCODE_SLOT_KEYS:
+                raise ValueError("opencode_slots 键只能是 code/general/free，收到: %s" % k)
+            slots[k] = resolve_opencode_model(v) if v else None
+        cfg["opencode_model_slots"] = slots
+        changed.append("opencode_model_slots=%s" % slots)
     if changed:
         save_config(cfg)
     return {"status": "ok", "changed": changed, "config": cfg}
@@ -937,14 +973,21 @@ def handle_call(name, args):
             raise ValueError("instruction 不能为空")
         timeout = min(int(args.get("timeout_seconds", 480)), 540)
         prompt = compose_prompt(args["type"], instruction)
-        executor = args.get("executor") or load_config().get("executor") or "codebuddy"
+        cfg = load_config()
+        executor = args.get("executor") or cfg.get("executor") or "codebuddy"
         if executor == "auto":
-            executor = load_config().get("executor", "codebuddy")
+            executor = cfg.get("executor", "codebuddy")
         if executor not in ("codebuddy", "opencode"):
             raise ValueError("executor 只能是 codebuddy 或 opencode")
         model_arg = resolve_model(args.get("model")) if args.get("model") not in (None, "auto") else None
         if executor == "opencode":
-            model = resolve_opencode_model(model_arg) if model_arg else None
+            if model_arg:
+                model = resolve_opencode_model(model_arg)
+            else:
+                # slot routing: coding subtasks vs everything else
+                slots = cfg.get("opencode_model_slots") or {}
+                slot_key = "code" if args["type"] in ("write_code", "review_code") else "general"
+                model = slots.get(slot_key) or cfg.get("opencode_default_model")
         else:
             model = model_arg
         resume = args.get("resume_session")

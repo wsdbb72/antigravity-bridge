@@ -111,6 +111,18 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 
 opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时查询）；登录什么通道就有什么模型（当前 OpenCode 官方通道 = `opencode-go/*`，与 codebuddy 官方通道同名）。
 
+### opencode 任务槽位路由（v2.5.1）
+
+`opencode_model_slots` 配置三个槽位，run_task **不传 model 时按任务类型自动选槽**：
+
+| 槽位 | 触发条件 | 当前配置 |
+|---|---|---|
+| `code` | type=write_code / review_code（审代码、写实现、改测试） | `opencode-go/deepseek-v4.1-flash`（编码质量最高，单价低） |
+| `general` | type=general（查资料、总结、长文档等非编码杂活） | `opencode-go/hy4-flash`（单价最低 + 1M 上下文，输入为主成本约 DeepSeek 一半） |
+| `free` | `model="free"`（别名：免费/零成本）显式指定 | `opencode-go/subq-savant-1.4-free`（格式转换、跑脚本验证等无脑活零成本） |
+
+显式传 model（别名或全 ID）总是优先于槽位路由。槽位可用 `workbuddy_set_models(opencode_slots={code, general, free})` 热更新。
+
 ## 超时与安全
 
 - 单次工具调用最长 540s（默认 480s）；超时会返回提示而非挂死，建议拆小任务或调大 timeout
@@ -126,3 +138,4 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.3：效率优化——detail 精简返回 + 完整报告落盘、resume_session 会话续用（失效自动降级）、报告输出纪律
 - v2.4：评审修复——① 故障分类加误判防护（done 状态只信任单行输出的开头 40 字符 + 首行成功标志优先，长报告里提到 429/SSL 不再误触发回退重跑）；② 空回退链不再崩溃（set_models 拒绝空链 + 手改坏配置时单次失败如实返回）；③ 超时改为击杀整个进程组（Popen + killpg，CLI 孙进程不再残留）；④ repo_path 预校验（不再误报"CLI 未安装"）、空 instruction 拒绝；⑤ stderr 中的认证提示也能识别；⑥ 报告文件名加毫秒防同秒覆盖；⑦ 限流记忆自动清理；⑧ 客户端断开（BrokenPipe）优雅退出
 - v2.5：opencode 执行器支持——`executor` 参数（run_task 每次可选 / set_models 切默认）；双执行器独立默认模型与回退链；opencode 别名复用 codebuddy 别名表 + 实时模型列表尾部匹配；NDJSON 递归提取（text 嵌套在 part 中）；`--session` 会话续用；限流记忆按执行器分键；认证提示按执行器给出对应登录指引。已验证：真实 E2E（默认模型执行 / 会话续用暗号测试 4s 命中）、27 项回归全过
+- v2.5.1：opencode 任务槽位路由——`opencode_model_slots`（code/general/free 三槽），run_task 不传 model 时按任务类型自动选槽，`model="free"` 直达零成本槽；`workbuddy_set_models(opencode_slots=...)` 热更新。34 项回归全过 + free 槽真实 E2E 通过

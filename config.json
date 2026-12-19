@@ -9,6 +9,11 @@
   "opencode_fallback_models": [
     "opencode-go/glm-5.3-flash"
   ],
+  "opencode_model_slots": {
+    "code": "opencode-go/deepseek-v4.1-flash",
+    "general": "opencode-go/hy4-flash",
+    "free": "opencode-go/subq-savant-1.4-free"
+  },
   "network_retries": 2,
   "network_backoff_seconds": [
     3,
