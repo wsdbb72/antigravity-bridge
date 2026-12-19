@@ -40,7 +40,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.7.0"
+SERVER_VERSION = "2.8.0"
 CODEBUDDY_BIN = "codebuddy"
 # GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
 # be absent from PATH: fall back to the well-known install locations.
@@ -53,6 +53,7 @@ OPENCODE_FALLBACK_BIN = os.path.expanduser("~/.opencode/bin/opencode")
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BRIDGE_DIR, "config.json")
 LEDGER_PATH = os.path.join(BRIDGE_DIR, "LEDGER.md")
+JOBS_DIR = os.path.join(BRIDGE_DIR, "jobs")
 
 DEFAULT_CONFIG = {
     "executor": "codebuddy",  # which CLI runs the task: codebuddy | opencode
@@ -72,6 +73,9 @@ DEFAULT_CONFIG = {
     "network_backoff_seconds": [3, 8],
     "overload_retry_delay_seconds": 5,
     "rate_limit_memory_minutes": 10,
+    # background=true tasks run detached from the MCP call; this is their
+    # wall-clock cap (RAID5/HDD servers with many small files can take hours)
+    "background_max_seconds": 21600,
 }
 
 RATE_LIMIT_HARD_SIGNS = ("rate limit", "rate-limit", "ratelimit", "429",
@@ -347,6 +351,8 @@ TYPE_PROMPTS = {
         "在当前项目目录中完成以下编码任务：\n{instruction}\n\n"
         "要求：动手实现（可直接读写文件、执行命令）；改动前先理解项目结构与相关代码；"
         "完成后自行验证（如有测试/构建命令则运行）。\n"
+        "若涉及大规模文件枚举/搜索（海量小文件、RAID 机械盘、远程挂载），"
+        "写脚本让结果落盘到文件再读取摘要，不要在会话里逐个处理文件。\n"
         "报告格式（务必精炼，全文不超过 25 行）：第一行一句话结论；"
         "然后列出改动文件（路径 + 一句话说明）；最后验证结果。不要粘贴大段代码。"
     ),
@@ -357,7 +363,11 @@ TYPE_PROMPTS = {
         "第一行给总体结论。只列真实存在的问题，不要凑数，不要粘贴大段代码。"
     ),
     "general": (
-        "{instruction}\n\n完成后用中文摘要：第一行一句话结论，然后要点逐条列出，"
+        "{instruction}\n\n"
+        "注意：若涉及大规模文件枚举/搜索（海量小文件、RAID 机械盘、远程挂载），"
+        "用 find/rsync --dry-run/du 等命令把结果写入文件，再读取文件摘要分析，"
+        "不要在会话里逐个处理文件。\n"
+        "完成后用中文摘要：第一行一句话结论，然后要点逐条列出，"
         "全文不超过 20 行，不要粘贴大段输出。"
     ),
 }
@@ -1086,8 +1096,51 @@ TOOLS = [
                         "read that file only when you truly need details."
                     ),
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": (
+                        "Run detached as a background job (returns {status:'queued', job_id} "
+                        "immediately; the job keeps running even across restarts, cap "
+                        "background_max_seconds, default 6h). Use for long tasks (large-scale "
+                        "file enumeration/search on slow storage, big reviews) that would "
+                        "exceed ~30 minutes. Poll with workbuddy_poll_jobs."
+                    ),
+                },
             },
             "required": ["type", "repo_path", "instruction"],
+        },
+    },
+    {
+        "name": "workbuddy_poll_jobs",
+        "description": (
+            "Check background jobs launched via run_task(background=true). Pass job_id "
+            "for one job's full result, or omit it to list recent jobs (status, elapsed, "
+            "summary, full_report_path, resume_session). Poll sparingly — every few "
+            "minutes for long-running jobs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Specific job to inspect. Omit to list recent jobs.",
+                },
+                "last_n": {
+                    "type": "integer",
+                    "description": "How many recent jobs to list when job_id is omitted (default 5, max 20).",
+                },
+            },
+        },
+    },
+    {
+        "name": "workbuddy_cancel_job",
+        "description": "Kill a queued/running background job (by job_id) and mark it cancelled.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Job to cancel."},
+            },
+            "required": ["job_id"],
         },
     },
     {
@@ -1226,9 +1279,254 @@ def tool_get_models():
     }
 
 
+# ------------------------------------------- background jobs (v2.8.0) -------
+
+def _job_path(job_id):
+    return os.path.join(JOBS_DIR, "%s.json" % job_id)
+
+
+def _load_job(job_id):
+    try:
+        with open(_job_path(job_id), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _save_job(state):
+    """Atomic write so a concurrent poll never reads a half-written state."""
+    os.makedirs(JOBS_DIR, exist_ok=True)
+    path = _job_path(state["job_id"])
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _spawn_background_job(args, timeout):
+    """Queue the task and launch a detached worker process. The worker
+    survives Antigravity/bridge restarts (own session, DEVNULL stdin) and is
+    bounded by background_max_seconds instead of the sync call cap."""
+    cfg = load_config()
+    max_seconds = int(cfg.get("background_max_seconds", 21600))
+    job_id = time.strftime("%Y%m%d-%H%M%S") + ("-b%04d" % (time.time() * 1000 % 10000))
+    state = {
+        "job_id": job_id,
+        "status": "queued",
+        "type": args.get("type", "general"),
+        "repo_path": args["repo_path"],
+        "instruction": (args.get("instruction") or "")[:300],
+        "task_args": args,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "created_epoch": time.time(),
+        "max_seconds": max_seconds,
+        "pid": None,
+    }
+    _save_job(state)
+    job_path = _job_path(job_id)
+    log_path = job_path[:-5] + ".log"
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--run-job", job_path],
+            cwd=BRIDGE_DIR,
+            stdin=subprocess.DEVNULL,
+            stdout=open(log_path, "w"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except Exception as e:
+        state["status"] = "error"
+        state["result"] = {"status": "error", "message": "无法启动后台任务进程: %s" % e}
+        state["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        state.pop("pid", None)
+        _save_job(state)
+        return state
+    state["pid"] = proc.pid
+    _save_job(state)
+    return {
+        "status": "queued",
+        "job_id": job_id,
+        "background": True,
+        "message": ("任务已进入后台执行（独立进程，不受本次调用超时限制，上限 %d 秒）。"
+                    "稍后用 workbuddy_poll_jobs 查询进度与结果；无需频繁轮询。"
+                    % max_seconds),
+        "log_path": log_path,
+        "repo_path": args["repo_path"],
+    }
+
+
+def _run_job_worker(job_path):
+    """Worker entry (--run-job): execute one queued job to completion."""
+    with open(job_path, encoding="utf-8") as f:
+        state = json.load(f)
+    if state.get("status") != "queued":
+        return  # cancelled or already handled
+    state["status"] = "running"
+    state["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    state["pid"] = os.getpid()
+    _save_job(state)
+    try:
+        result = execute_task(state["task_args"], int(state.get("max_seconds", 21600)))
+        result["job_id"] = state["job_id"]
+        result["background"] = True
+        txt = result.get("result")
+        if isinstance(txt, str) and len(txt) > 4000:
+            result["result"] = txt[:4000] + "\n…（后台回执截断，完整报告见 full_report_path）"
+        state["result"] = result
+        state["status"] = result.get("status", "done")
+    except Exception as e:
+        state["status"] = "error"
+        state["result"] = {"status": "error", "message": "后台任务异常: %s" % e}
+    state["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    state["finished_epoch"] = time.time()
+    state.pop("pid", None)
+    _save_job(state)
+
+
+def _job_summary(st, full=False):
+    out = {
+        "job_id": st.get("job_id"),
+        "status": st.get("status"),
+        "type": st.get("type"),
+        "repo_path": st.get("repo_path"),
+        "created_at": st.get("created_at"),
+        "instruction": (st.get("instruction") or "")[:120],
+    }
+    if st.get("status") in ("queued", "running"):
+        out["elapsed_seconds"] = round(time.time() - st.get("created_epoch", time.time()))
+        out["max_seconds"] = st.get("max_seconds")
+    r = st.get("result")
+    if r:
+        if full:
+            out["result"] = r
+        else:
+            out["result_summary"] = (r.get("result") or r.get("message") or "")[:400]
+            for k in ("full_report_path", "resume_session", "routed_by", "model"):
+                if r.get(k):
+                    out[k] = r[k]
+    if st.get("finished_at"):
+        out["finished_at"] = st["finished_at"]
+    return out
+
+
+def tool_poll_jobs(args):
+    job_id = args.get("job_id")
+    if job_id:
+        st = _load_job(job_id)
+        if not st:
+            raise ValueError("job 不存在: %s" % job_id)
+        return _job_summary(st, full=True)
+    last_n = min(int(args.get("last_n", 5)), 20)
+    if not os.path.isdir(JOBS_DIR):
+        return {"jobs": [], "message": "暂无后台任务"}
+    ids = sorted((fn[:-5] for fn in os.listdir(JOBS_DIR)
+                  if fn.endswith(".json")), reverse=True)
+    jobs = []
+    for jid in ids[:last_n]:
+        st = _load_job(jid)
+        if st:
+            jobs.append(_job_summary(st, full=(st.get("status") not in ("queued", "running"))))
+    return {"jobs": jobs}
+
+
+def tool_cancel_job(args):
+    job_id = args.get("job_id")
+    if not job_id:
+        raise ValueError("job_id 必填")
+    st = _load_job(job_id)
+    if not st:
+        raise ValueError("job 不存在: %s" % job_id)
+    if st.get("status") not in ("queued", "running"):
+        return {"status": st["status"], "message": "任务已结束，无需取消"}
+    killed = False
+    if st.get("pid"):
+        try:
+            os.killpg(st["pid"], signal.SIGKILL)
+            killed = True
+        except Exception:
+            pass
+    st["status"] = "cancelled"
+    st["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    st.pop("pid", None)
+    _save_job(st)
+    return {"status": "cancelled", "killed_process": killed,
+            "job_id": job_id, "message": "已取消。已完成的部分输出见 %s" % _job_path(job_id)[:-5] + ".log"}
+
+
+# -------------------------------------------------------------- dispatch ---
+
+def execute_task(args, timeout):
+    """Full pipeline shared by synchronous calls and background workers:
+    slot routing, run with failure recovery, brief/full detail handling,
+    report persistence and ledger append. Returns the result dict."""
+    repo_path = args["repo_path"]
+    instruction = (args.get("instruction") or "").strip()
+    prompt = compose_prompt(args["type"], instruction)
+    cfg = load_config()
+    executor = args.get("executor") or cfg.get("executor") or "codebuddy"
+    if executor == "auto":
+        executor = cfg.get("executor", "codebuddy")
+    if executor not in ("codebuddy", "opencode"):
+        raise ValueError("executor 只能是 codebuddy 或 opencode")
+    model_arg = resolve_model(args.get("model")) if args.get("model") not in (None, "auto") else None
+    routed_by = None
+    if executor == "opencode":
+        if model_arg:
+            model = resolve_opencode_model(model_arg)
+            routed_by = "explicit"
+        else:
+            # slot routing; optionally pre-classify with the free slot to
+            # catch a miscategorized task from the planner
+            slots = cfg.get("opencode_model_slots") or {}
+            declared = "code" if args["type"] in ("write_code", "review_code") else "general"
+            verdict = None
+            if cfg.get("opencode_auto_classify", True):
+                verdict = classify_slot(
+                    instruction, args["type"],
+                    min(int(cfg.get("opencode_classify_timeout_seconds", 60)), max(timeout // 4, 20)),
+                    repo_path)
+            if verdict in ("code", "general", "free"):
+                if verdict == "free" and args["type"] in ("write_code", "review_code"):
+                    # free-slot guard: never let auto-classification send code
+                    # work to the zero-cost slot; force it onto the code slot
+                    model = slots.get("code")
+                    routed_by = "classifier:free->code"
+                else:
+                    model = slots.get(verdict)
+                    routed_by = "classifier:%s" % verdict
+            else:
+                model = slots.get(declared) or cfg.get("opencode_default_model")
+                routed_by = "declared:%s" % declared
+    else:
+        model = model_arg
+    resume = args.get("resume_session")
+    detail = args.get("detail") or "auto"
+    result = run_task(prompt, repo_path, timeout, model=model, resume=resume,
+                      executor=executor)
+    if routed_by:
+        result["routed_by"] = routed_by
+    if resumed := (resume and result.get("session_id")):
+        result["resumed_session"] = True
+    # session chaining: always surface it so the planner can pass it back
+    if result.get("session_id"):
+        result["resume_session"] = result["session_id"]
+    # detail economy: brief by default except review reports, which are the deliverable
+    full_text = result.get("result") or result.get("message") or ""
+    effective = detail if detail in ("brief", "full") else ("full" if args["type"] == "review_code" else "brief")
+    report_path = save_report(full_text, args["type"])
+    if effective == "brief" and result.get("status") == "done":
+        result["result"] = make_brief(full_text)
+        result["detail"] = "brief"
+    result["detail"] = effective
+    if report_path:
+        result["full_report_path"] = report_path
+    append_ledger(args, repo_path, model, result, report_path=report_path)
+    return result
+
+
 def handle_call(name, args):
     if name == "workbuddy_run_task":
-        repo_path = args["repo_path"]
+        repo_path = args.get("repo_path") or ""
         if not repo_path.startswith("/"):
             raise ValueError("repo_path must be an absolute path")
         if not os.path.isdir(repo_path):
@@ -1238,68 +1536,15 @@ def handle_call(name, args):
         instruction = (args.get("instruction") or "").strip()
         if not instruction:
             raise ValueError("instruction 不能为空")
+        compose_prompt(args.get("type") or "", instruction)  # validates type
         timeout = min(int(args.get("timeout_seconds", 600)), 1800)
-        prompt = compose_prompt(args["type"], instruction)
-        cfg = load_config()
-        executor = args.get("executor") or cfg.get("executor") or "codebuddy"
-        if executor == "auto":
-            executor = cfg.get("executor", "codebuddy")
-        if executor not in ("codebuddy", "opencode"):
-            raise ValueError("executor 只能是 codebuddy 或 opencode")
-        model_arg = resolve_model(args.get("model")) if args.get("model") not in (None, "auto") else None
-        routed_by = None
-        if executor == "opencode":
-            if model_arg:
-                model = resolve_opencode_model(model_arg)
-                routed_by = "explicit"
-            else:
-                # slot routing; optionally pre-classify with the free slot to
-                # catch a miscategorized task from the planner
-                slots = cfg.get("opencode_model_slots") or {}
-                declared = "code" if args["type"] in ("write_code", "review_code") else "general"
-                verdict = None
-                if cfg.get("opencode_auto_classify", True):
-                    verdict = classify_slot(
-                        instruction, args["type"],
-                        min(int(cfg.get("opencode_classify_timeout_seconds", 60)), max(timeout // 4, 20)),
-                        repo_path)
-                if verdict in ("code", "general", "free"):
-                    if verdict == "free" and args["type"] in ("write_code", "review_code"):
-                        # free-slot guard: never let auto-classification send code
-                        # work to the zero-cost slot; force it onto the code slot
-                        model = slots.get("code")
-                        routed_by = "classifier:free->code"
-                    else:
-                        model = slots.get(verdict)
-                        routed_by = "classifier:%s" % verdict
-                else:
-                    model = slots.get(declared) or cfg.get("opencode_default_model")
-                    routed_by = "declared:%s" % declared
-        else:
-            model = model_arg
-        resume = args.get("resume_session")
-        detail = args.get("detail") or "auto"
-        result = run_task(prompt, repo_path, timeout, model=model, resume=resume,
-                          executor=executor)
-        if routed_by:
-            result["routed_by"] = routed_by
-        if resumed := (resume and result.get("session_id")):
-            result["resumed_session"] = True
-        # session chaining: always surface it so the planner can pass it back
-        if result.get("session_id"):
-            result["resume_session"] = result["session_id"]
-        # detail economy: brief by default except review reports, which are the deliverable
-        full_text = result.get("result") or result.get("message") or ""
-        effective = detail if detail in ("brief", "full") else ("full" if args["type"] == "review_code" else "brief")
-        report_path = save_report(full_text, args["type"])
-        if effective == "brief" and result.get("status") == "done":
-            result["result"] = make_brief(full_text)
-            result["detail"] = "brief"
-        result["detail"] = effective
-        if report_path:
-            result["full_report_path"] = report_path
-        append_ledger(args, repo_path, model, result, report_path=report_path)
-        return result
+        if args.get("background"):
+            return _spawn_background_job(args, timeout)
+        return execute_task(args, timeout)
+    if name == "workbuddy_poll_jobs":
+        return tool_poll_jobs(args)
+    if name == "workbuddy_cancel_job":
+        return tool_cancel_job(args)
     if name == "workbuddy_set_models":
         return tool_set_models(args)
     if name == "workbuddy_get_models":
@@ -1368,4 +1613,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--run-job":
+        _run_job_worker(sys.argv[2])
+        sys.exit(0)
     main()

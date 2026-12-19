@@ -22,5 +22,6 @@
     8
   ],
   "overload_retry_delay_seconds": 5,
-  "rate_limit_memory_minutes": 10
+  "rate_limit_memory_minutes": 10,
+  "background_max_seconds": 21600
 }

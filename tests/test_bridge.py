@@ -136,6 +136,7 @@ check("cls done one-liner rate limit",
 check("cls error network", B._classify({"status": "error", "result": "fetch failed"}) == "network")
 
 # --- 7. opencode slot routing + free-model pre-classification ---
+_REAL_APPEND_LEDGER = B.append_ledger
 B.append_ledger = lambda *a, **k: None  # keep ledger clean during mocked runs
 B.RATE_LIMIT_MEMORY.clear()
 slots = B.load_config().get("opencode_model_slots") or {}
@@ -315,6 +316,74 @@ B.subprocess.Popen = orig_popen
 check("long success with /login not auth_required",
       r.get("status") == "done" and r.get("session_id") == "ses_long1", r)
 check("long success unauthorized not auth_required", "unauthorized" in (r.get("result") or ""), r)
+
+# --- 12. v2.8.0: background jobs ---
+B.append_ledger = _REAL_APPEND_LEDGER  # restore: background workers must append
+B.JOBS_DIR = os.path.join(_TMP, "jobs")
+
+B.subprocess.Popen = lambda cmd, **kw: FakeProc("", "", 0)  # never launch a real worker
+spawn = B.handle_call("workbuddy_run_task", {
+    "type": "general", "repo_path": "/tmp",
+    "instruction": "后台任务测试", "background": True, "executor": "opencode",
+})
+B.subprocess.Popen = orig_popen
+check("background spawn returns queued+job_id",
+      spawn.get("status") == "queued" and spawn.get("job_id"), spawn)
+
+job_id = spawn["job_id"]
+job_path = B._job_path(job_id)
+check("job state file written", os.path.exists(job_path))
+st = B._load_job(job_id)
+check("job state queued + task_args", st["status"] == "queued" and "task_args" in st, st)
+
+# run the worker in-process (run_task -> _run_once is mocked above via run_task mocks)
+_seen_worker = []
+def fake_worker_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _seen_worker.append((timeout, executor))
+    return {"status": "done", "result": "后台完成", "duration_seconds": 1, "session_id": "ses_bg"}
+_run_once_saver = B.run_task.__globals__["_run_once"]
+B.run_task.__globals__["_run_once"] = fake_worker_once
+B._run_job_worker(job_path)
+B.run_task.__globals__["_run_once"] = _run_once_saver
+
+st = B._load_job(job_id)
+check("worker finished job", st["status"] == "done", st)
+check("worker used background_max_seconds budget",
+      _seen_worker and _seen_worker[-1][0] > 20000, _seen_worker)
+check("worker result carries job_id+background",
+      st["result"].get("job_id") == job_id and st["result"].get("background") is True, st)
+check("worker appended ledger", "后台任务测试" in open(B.LEDGER_PATH, encoding="utf-8").read())
+
+poll = B.tool_poll_jobs({"job_id": job_id})
+check("poll by job_id full result", poll.get("result", {}).get("status") == "done", poll)
+lst = B.tool_poll_jobs({"last_n": 5})
+check("poll list finds job", any(j["job_id"] == job_id for j in lst.get("jobs", [])), lst)
+
+# cancel: queued job with a fake pid
+B._save_job({"job_id": "cancel-test", "status": "running", "pid": None,
+             "type": "general", "repo_path": "/tmp", "instruction": "x",
+             "created_at": "t", "created_epoch": time.time()})
+rc = B.tool_cancel_job({"job_id": "cancel-test"})
+check("cancel marks cancelled", rc.get("status") == "cancelled", rc)
+check("cancelled job re-poll", B._load_job("cancel-test")["status"] == "cancelled")
+try:
+    B.tool_poll_jobs({"job_id": "no-such"})
+    check("poll unknown job raises", False)
+except ValueError:
+    check("poll unknown job raises", True)
+
+# sync path unaffected: handle_call without background still runs inline
+calls.clear()
+def fake_sync_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    calls.append(executor)
+    return {"status": "done", "result": "同步完成", "duration_seconds": 1, "session_id": "ses_s"}
+B.run_task.__globals__["_run_once"] = fake_sync_once
+B._run_once = fake_sync_once
+rsync = B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/tmp",
+                        "instruction": "同步路径", "executor": "opencode"})
+check("sync path runs inline (no job file)",
+      rsync.get("status") == "done" and "job_id" not in rsync, rsync)
+B._run_once = orig
 
 print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))
 for f in FAIL: print("  FAIL:", f)

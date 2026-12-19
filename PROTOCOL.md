@@ -129,7 +129,9 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 
 ## 超时与安全
 
-- 单次工具调用最长 1800s（默认 600s）；超时会返回提示而非挂死，建议拆小任务或调大 timeout
+- 同步调用最长 1800s（默认 600s）；超时会返回提示而非挂死，建议拆小任务或调大 timeout
+- **后台任务（v2.8）**：`background: true` 时桥立即返回 `{status:"queued", job_id}`，任务在分离 worker 进程执行（独立会话组、DEVNULL stdin），上限 `background_max_seconds`（默认 21600 = 6 小时），**跨 Antigravity/桥重启存活**。用 `workbuddy_poll_jobs(job_id)` 查询进度与结果（done 时含 result 摘要、full_report_path、resume_session），`workbuddy_cancel_job(job_id)` 杀进程组中止。适用：RAID/机械盘服务器的大规模文件枚举、海量小文件搜索、超长构建等
+- 大规模枚举类任务的提示词模板会指引执行器「写脚本落盘结果再读摘要」，避免在会话里逐个处理文件烧上下文
 - `-y` 跳过常规权限确认（无头模式必需）；高危操作仍会拦截
 - 仅在可信本机环境使用；instruction 来自 Antigravity 模型，注意不要把敏感凭据目录作为 repo_path
 
@@ -148,3 +150,4 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.6.2：**修复子进程挂死**——执行器 CLI 继承了桥的 stdin（即 MCP 持久连接，永不关闭），`opencode run` 在其中等待 EOF 而永久挂起。所有 CLI 子进程改为 `stdin=DEVNULL`。用「stdin 全程保持开启」的忠实模拟复现并验证修复（7.4s 完成）
 - v2.6.3：复检加固——① `opencode models` 查询同样断开 stdin（避免吞掉 MCP 流中的协议报文）；② codebuddy 二进制增加兜底路径 `~/.local/bin/codebuddy`（图形应用启动的桥不加载 `~/.zshrc`，PATH 中没有该目录时会误报“CLI 未安装”）；③ 返回值始终携带实际使用的 `model`（此前仅在发生回退/重试时才带 `attempts`，一次成功时无法审计用了哪个模型）；④ 回归测试与 E2E 脚本纳入仓库 `tests/`，测试与真实配置/台账/报告完全隔离。在「精简 PATH + 系统 Python 3.9」的图形应用环境下双执行器真实 E2E 通过，41 项回归全过
 - v2.7.0：超时与限流健壮性——① 超时默认值 600s、上限 1800s（schema 与 handle_call 同步）；② 429 错误文本解析重置时间（支持 UTC+8 / UTC / UTC-5 等），限流记忆使用未来重置时刻、过期或无重置时回退 TTL，`get_models` 返回剩余分钟数；③ free 槽护栏：预分类为 free 但声明 write_code/review_code 时强制改走 code 槽（`routed_by=classifier:free->code`），显式 `model="free"` 仍尊重 free 槽；④ 超时保留已捕获的部分输出并提取 `session_id` 以便续用；⑤ 修复长成功输出中 `/login`、`unauthorized` 等认证关键词的误判（仅在错误退出或短输出时识别为 auth_required）
+- v2.8.0：**后台任务模式**——`run_task(background=true)` 立即返回 `job_id`，任务由分离 worker 进程（`--run-job`）执行，上限 `background_max_seconds`（默认 6h），跨桥/Antigravity 重启存活；新工具 `workbuddy_poll_jobs`（查询进度/结果）与 `workbuddy_cancel_job`（杀进程组中止）；执行管线抽取为 `execute_task` 供同步/后台共用（路由/恢复/台账/报告行为一致）；提示词模板增加大规模枚举「脚本落盘」指引。真实 E2E：spawn 0s 返回 → worker 跑完 30s 任务落产物 → poll 全程可见 → cancel 杀进程组；78 项回归全过
