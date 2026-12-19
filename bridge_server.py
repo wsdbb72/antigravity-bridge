@@ -2,9 +2,12 @@
 """
 WorkBuddy Bridge (CLI mode) - MCP stdio server for Google Antigravity.
 
-Delegates coding tasks from Antigravity to WorkBuddy Code CLI (codebuddy)
-in headless mode. Tasks run synchronously; the tool call returns when the
-CLI finishes.
+Delegates coding tasks from Antigravity to a local coding CLI executor in
+headless mode. Tasks run synchronously; the tool call returns when the CLI
+finishes. Two executors are supported, switchable per call or via config:
+- codebuddy: WorkBuddy Code CLI (Tencent official model channel)
+- opencode:  OpenCode CLI (Anthropic / OpenAI / Google / ... with the user's
+  own `opencode auth login` credentials)
 
 Features:
 - Model alias resolution (ds / dsv41flash / deepseek-flash / ... -> official IDs)
@@ -28,20 +31,28 @@ Features:
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
 
 PROTOCOL_VERSION = "2024-11-05"
+SERVER_VERSION = "2.5.0"
 CODEBUDDY_BIN = "codebuddy"
+OPENCODE_BIN = "opencode"
+OPENCODE_FALLBACK_BIN = os.path.expanduser("~/.opencode/bin/opencode")
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BRIDGE_DIR, "config.json")
 LEDGER_PATH = os.path.join(BRIDGE_DIR, "LEDGER.md")
 
 DEFAULT_CONFIG = {
+    "executor": "codebuddy",  # which CLI runs the task: codebuddy | opencode
     "default_model": "deepseek-v4.1-flash",
     "fallback_models": ["glm-5.3-flash", "kimi-k3"],
+    # opencode has its own model namespace (provider/model); per-executor defaults
+    "opencode_default_model": None,
+    "opencode_fallback_models": [],
     "network_retries": 2,
     "network_backoff_seconds": [3, 8],
     "overload_retry_delay_seconds": 5,
@@ -146,6 +157,108 @@ def resolve_model(model):
         return _OFFICIAL_BY_NORM[n]
     return m
 
+# -------------------------------------------------- opencode model lookup ---
+
+OPENCODE_PROVIDER_ALIASES = {
+    "claude": "anthropic", "anthropic": "anthropic", "anthropicclaude": "anthropic",
+    "gpt": "openai", "openai": "openai", "chatgpt": "openai",
+    "gemini": "google", "google": "google",
+    "deepseek": "deepseek", "深度求索": "deepseek",
+    "kimi": "moonshotai", "moonshot": "moonshotai", "月之暗面": "moonshotai",
+    "glm": "zhipuai", "zhipu": "zhipuai", "chatglm": "zhipuai", "智谱": "zhipuai",
+    "qwen": "alibaba", "通义": "alibaba",
+    "grok": "xai", "xai": "xai",
+    "mistral": "mistral",
+    "local": "ollama", "ollama": "ollama",
+}
+
+_OPENCODE_MODELS_CACHE = {"ts": 0.0, "models": []}
+
+
+def _opencode_bin():
+    found = shutil.which(OPENCODE_BIN)
+    if found:
+        return found
+    if os.path.isfile(OPENCODE_FALLBACK_BIN):
+        return OPENCODE_FALLBACK_BIN
+    return None
+
+
+def _opencode_models():
+    """Live list of available opencode models (provider/model ids), cached 5 min.
+    `opencode models` prints one provider/model id per line (no --format json
+    support on this subcommand)."""
+    if time.time() - _OPENCODE_MODELS_CACHE["ts"] < 300:
+        return _OPENCODE_MODELS_CACHE["models"]
+    bin_path = _opencode_bin()
+    if not bin_path:
+        return []
+    try:
+        proc = subprocess.run(
+            [bin_path, "models"],
+            capture_output=True, text=True, timeout=30,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            return []
+        try:  # tolerate a future --format json capability
+            data = json.loads(raw)
+        except Exception:
+            data = raw.splitlines()
+        models = []
+        for item in data if isinstance(data, list) else []:
+            if isinstance(item, str) and item.strip():
+                line = item.strip()
+                # keep only model-id-looking lines, skip help/table decoration
+                if "/" in line and " " not in line:
+                    models.append(line)
+            elif isinstance(item, dict):
+                mid = item.get("id") or item.get("model") or item.get("name")
+                if isinstance(mid, str) and mid:
+                    models.append(mid)
+        if models:
+            _OPENCODE_MODELS_CACHE.update(ts=time.time(), models=models)
+        return models
+    except Exception:
+        return []
+
+
+def resolve_opencode_model(model):
+    """Resolve a nickname to opencode's provider/model id.
+    Strategy (in order):
+      1. provider/model strings pass through untouched
+      2. codebuddy alias table (ds, glm53flash, kimi, ...) resolves to a
+         canonical model ID, tail-matched against the live list — the
+         opencode-go gateway hosts the same model names as the codebuddy
+         channel (opencode-go/deepseek-v4.1-flash, ...)
+      3. provider aliases (claude -> anthropic/..., gpt -> openai/...)
+      4. fuzzy single match on the live list; otherwise passthrough"""
+    if not model:
+        return None
+    m = model.strip()
+    if "/" in m:
+        return m
+    models = _opencode_models()
+    canonical = resolve_model(m)
+    if canonical:
+        tail_matches = [x for x in models if x.split("/", 1)[1] == canonical]
+        if tail_matches:
+            return tail_matches[0]
+        exact = [x for x in models if x == canonical]
+        if exact:
+            return exact[0]
+    n = m.translate(_NORM_TRANS).lower()
+    provider = OPENCODE_PROVIDER_ALIASES.get(n)
+    if provider:
+        matches = [x for x in models if x.split("/", 1)[0].lower() == provider]
+        if matches:
+            return matches[0]
+        return "%s/%s" % (provider, m)  # best effort when the live list is empty
+    cands = [x for x in models if n in x.translate(_NORM_TRANS).lower()]
+    if len(cands) == 1:
+        return cands[0]
+    return m
+
 # ------------------------------------------------------------- prompting ---
 
 TYPE_PROMPTS = {
@@ -213,13 +326,29 @@ def save_report(text, task_type):
 
 # ------------------------------------------------------------- execution ---
 
-def _run_once(prompt, repo_path, timeout, model, resume=None):
+def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebuddy"):
     started = time.time()
-    cmd = [CODEBUDDY_BIN, "-p", prompt, "-y", "--output-format", "json"]
-    if model:
-        cmd += ["--model", model]
-    if resume:
-        cmd += ["-r", resume]
+    if executor == "opencode":
+        bin_path = _opencode_bin()
+        if not bin_path:
+            return {
+                "status": "error",
+                "message": "opencode CLI not found. Install: curl -fsSL https://opencode.ai/install | bash",
+            }
+        # --auto: approve permissions (headless); --archived: keep scripted
+        # runs out of the interactive session list; --format json: NDJSON events
+        cmd = [bin_path, "run", "--auto", "--archived", "--format", "json"]
+        if model:
+            cmd += ["--model", model]
+        if resume:
+            cmd += ["--session", resume]
+        cmd.append(prompt)
+    else:
+        cmd = [CODEBUDDY_BIN, "-p", prompt, "-y", "--output-format", "json"]
+        if model:
+            cmd += ["--model", model]
+        if resume:
+            cmd += ["-r", resume]
     try:
         proc = subprocess.Popen(
             cmd,
@@ -230,6 +359,8 @@ def _run_once(prompt, repo_path, timeout, model, resume=None):
             start_new_session=True,  # own process group: allows killing the whole tree
         )
     except FileNotFoundError:
+        if executor == "opencode":
+            return {"status": "error", "message": "opencode CLI not found on PATH."}
         return {"status": "error", "message": "codebuddy CLI not found on PATH. Install: npm install -g @tencent-ai/codebuddy-code"}
     except PermissionError:
         return {"status": "error", "message": "repo_path is not accessible: %s" % repo_path}
@@ -263,13 +394,56 @@ def _run_once(prompt, repo_path, timeout, model, resume=None):
     duration = round(time.time() - started)
     out = (out or "").strip()
     err = (err or "").strip()
-    parsed = None
-    try:
-        parsed = json.loads(out)
-    except Exception:
-        pass
 
-    if isinstance(parsed, list):
+    # 1) NDJSON event stream (opencode --format json): every line is JSON
+    ndjson = None
+    if out.lstrip().startswith("{"):
+        events, ok = [], True
+        for ln in out.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                events.append(json.loads(ln))
+            except Exception:
+                ok = False
+                break
+        if ok and events:
+            ndjson = events
+
+    parsed = None
+    if ndjson is None:
+        try:
+            parsed = json.loads(out)
+        except Exception:
+            pass
+
+    if ndjson is not None:
+        # Defensive extraction: opencode's NDJSON events nest payloads (e.g.
+        # {"type":"text","part":{"text":...}}), so scan recursively for
+        # session ids and text values anywhere in the event stream.
+        session_id = None
+        texts = []
+
+        def _collect(obj, keys, acc):
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if k in keys and isinstance(v, str) and v.strip():
+                        acc.append(v.strip())
+                    else:
+                        _collect(v, keys, acc)
+            elif isinstance(obj, list):
+                for v in obj:
+                    _collect(v, keys, acc)
+
+        sid_acc = []
+        _collect(ndjson, ("sessionID", "session_id", "sessionId"), sid_acc)
+        if sid_acc:
+            session_id = sid_acc[0]
+        _collect(ndjson, ("text",), texts)
+        result_text = "\n".join(texts) if texts else (out or err or "(no output)")
+        is_error = proc.returncode != 0
+    elif isinstance(parsed, list):
         # codebuddy --output-format json emits an event stream array;
         # extract only the final "result" event.
         result_text, is_error, session_id = None, proc.returncode != 0, None
@@ -292,11 +466,17 @@ def _run_once(prompt, repo_path, timeout, model, resume=None):
 
     # auth prompt can surface on stderr when JSON parsing fails entirely
     combined = (result_text + "\n" + err).lower()
-    if "authentication required" in combined or "/login" in combined:
+    auth_signs = ("authentication required", "/login", "not authenticated",
+                  "not logged in", "api key required", "no api key",
+                  "invalid api key", "unauthorized")
+    if any(s in combined for s in auth_signs):
+        how = ("请在终端运行 `opencode auth login` 选择服务商并填入 API key。"
+               if executor == "opencode"
+               else "请在终端运行 `codebuddy` 进入交互模式后执行 /login 完成认证。")
         return {
             "status": "auth_required",
             "duration_seconds": duration,
-            "message": "WorkBuddy Code CLI 未登录。请在终端运行 `codebuddy` 进入交互模式后执行 /login 完成认证。",
+            "message": "%s CLI 未登录或凭据无效。%s" % (executor, how),
         }
 
     return {
@@ -360,7 +540,8 @@ def _classify(result):
     return None  # success
 
 
-def run_codebuddy(prompt, repo_path, timeout, model=None, fallback_chain=None, resume=None):
+def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
+             resume=None, executor="codebuddy"):
     """Run with failure classification and recovery. All recovery attempts
     share the `timeout` budget. Strategy:
       - hard rate limit  -> next model in fallback chain (immediately)
@@ -371,21 +552,25 @@ def run_codebuddy(prompt, repo_path, timeout, model=None, fallback_chain=None, r
     re-understanding the project); it is dropped after the first failed
     attempt in case the session no longer exists.
     Models rate-limited recently are remembered so the auto-default can skip
-    them on the next task."""
+    them on the next task. Rate-limit memory and fallback chains are
+    per-executor (codebuddy and opencode model namespaces don't overlap)."""
     cfg = load_config()
     if not model:
-        model = cfg.get("default_model")
+        model = cfg.get("opencode_default_model" if executor == "opencode" else "default_model")
     skipped_primary = None
     ttl = float(cfg.get("rate_limit_memory_minutes", 10)) * 60
     now = time.monotonic()
+    rl_key = "%s:%s" % (executor, model) if model else None
     # prune stale rate-limit memory entries
     for m in [m for m, t in RATE_LIMIT_MEMORY.items() if now - t >= ttl]:
         del RATE_LIMIT_MEMORY[m]
-    if model in RATE_LIMIT_MEMORY:
-        chain_all = fallback_chain if fallback_chain is not None else cfg.get("fallback_models", [])
+    if rl_key and rl_key in RATE_LIMIT_MEMORY:
+        chain_all = fallback_chain if fallback_chain is not None else cfg.get(
+            "opencode_fallback_models" if executor == "opencode" else "fallback_models", [])
         if chain_all:  # empty chain -> keep the default, let it fail honestly
             skipped_primary = model
             model = chain_all[0]
+            rl_key = "%s:%s" % (executor, model)
             fallback_chain = chain_all[1:]
 
     deadline = time.time() + timeout
@@ -395,7 +580,8 @@ def run_codebuddy(prompt, repo_path, timeout, model=None, fallback_chain=None, r
     backoffs = cfg.get("network_backoff_seconds", [3, 8])
     overload_delay = float(cfg.get("overload_retry_delay_seconds", 5))
     overload_retried = False
-    full_chain = fallback_chain if fallback_chain is not None else cfg.get("fallback_models", [])
+    full_chain = fallback_chain if fallback_chain is not None else cfg.get(
+        "opencode_fallback_models" if executor == "opencode" else "fallback_models", [])
     chain = [m for m in full_chain if m != model]
     resume_active = resume
     result = None
@@ -411,7 +597,8 @@ def run_codebuddy(prompt, repo_path, timeout, model=None, fallback_chain=None, r
             }
             break
 
-        result = _run_once(prompt, repo_path, remaining, model, resume=resume_active)
+        result = _run_once(prompt, repo_path, remaining, model, resume=resume_active,
+                           executor=executor)
         kind = _classify(result)
         attempts.append({
             "model": model,
@@ -425,19 +612,20 @@ def run_codebuddy(prompt, repo_path, timeout, model=None, fallback_chain=None, r
             # reason): drop it and retry once as a fresh session.
             resume_active = None
             if kind != "auth":
-                if kind in ("rate_limit_hard", "rate_limit_soft"):
-                    RATE_LIMIT_MEMORY[model] = time.monotonic()
+                if rl_key and kind in ("rate_limit_hard", "rate_limit_soft"):
+                    RATE_LIMIT_MEMORY[rl_key] = time.monotonic()
                 continue
 
         if kind is None:
             break  # success
         if kind == "auth":
             break
-        if kind in ("rate_limit_hard", "rate_limit_soft"):
-            RATE_LIMIT_MEMORY[model] = time.monotonic()
+        if rl_key and kind in ("rate_limit_hard", "rate_limit_soft"):
+            RATE_LIMIT_MEMORY[rl_key] = time.monotonic()
         if kind == "rate_limit_hard":
             if chain:
                 model = chain.pop(0)
+                rl_key = "%s:%s" % (executor, model)
                 continue
             break
         if kind == "rate_limit_soft":
@@ -447,6 +635,7 @@ def run_codebuddy(prompt, repo_path, timeout, model=None, fallback_chain=None, r
                 continue
             if chain:
                 model = chain.pop(0)
+                rl_key = "%s:%s" % (executor, model)
                 continue
             break
         if kind == "network":
@@ -460,9 +649,12 @@ def run_codebuddy(prompt, repo_path, timeout, model=None, fallback_chain=None, r
             # so keep walking the fallback chain before giving up
             if chain:
                 model = chain.pop(0)
+                rl_key = "%s:%s" % (executor, model)
                 continue
             break
         break  # other / hung
+
+    result["executor"] = executor
 
     if skipped_primary:
         result["primary_skipped"] = skipped_primary
@@ -511,11 +703,12 @@ def append_ledger(task_args, repo_path, requested_model, result, report_path=Non
 
     entry = (
         "\n## [%s] %s @ %s\n"
-        "- 模型: %s %s\n"
+        "- 执行器: %s ｜ 模型: %s %s\n"
         "- 状态: %s ｜ 耗时 %ss ｜ session: %s%s\n"
         "- 指令: %s\n"
         "- 结果摘要:\n%s\n"
     ) % (ts, task_args.get("type", "general"), repo_path,
+         result.get("executor", "codebuddy"),
          final_model, recovery, status, duration, session,
          (" ｜ 续用会话" if resumed else ""),
          instruction or "(空)", body or "(无输出)")
@@ -583,12 +776,25 @@ TOOLS = [
                     "type": "integer",
                     "description": "Max execution time in seconds (default 480, max 540).",
                 },
+                "executor": {
+                    "type": "string",
+                    "enum": ["auto", "codebuddy", "opencode"],
+                    "description": (
+                        "Which CLI executor runs the task. 'auto' (default) uses the "
+                        "configured default executor. 'codebuddy' = WorkBuddy Code CLI "
+                        "(Tencent models). 'opencode' = OpenCode CLI (Anthropic/OpenAI/"
+                        "Google/... via your own `opencode auth login` credentials); its "
+                        "model aliases (claude/gpt/gemini/kimi/...) resolve against the "
+                        "live `opencode models` list."
+                    ),
+                },
                 "model": {
                     "type": "string",
                     "description": (
-                        "Executor model; nicknames/aliases are auto-resolved (ds, dsv41flash, "
-                        "deepseek-flash, glm, kimi, gpt, 谷歌, 混元, auto, ...). Omit or 'auto' "
-                        "to use the configured default model."
+                        "Executor model; nicknames/aliases are auto-resolved per executor "
+                        "(ds, dsv41flash, glm, kimi, ... for codebuddy; claude, gpt, "
+                        "gemini, ... for opencode). Omit or 'auto' to use the configured "
+                        "default model of the selected executor."
                     ),
                 },
                 "resume_session": {
@@ -616,28 +822,36 @@ TOOLS = [
     {
         "name": "workbuddy_set_models",
         "description": (
-            "Switch the bridge's default executor model and/or the rate-limit fallback "
-            "chain. Accepts the same aliases as run_task (ds, glm, kimi, auto, ...). "
-            "Settings persist in config.json and take effect immediately."
+            "Switch the bridge's executor and/or models. 'executor' selects the CLI "
+            "(codebuddy or opencode). 'default_model' and 'fallback_models' apply to "
+            "the executor selected by this call's 'executor' param (or the current "
+            "default executor) — the two executors keep separate model namespaces. "
+            "Accepts the same aliases as run_task. Settings persist in config.json "
+            "and take effect immediately."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "executor": {
+                    "type": "string",
+                    "enum": ["codebuddy", "opencode"],
+                    "description": "Switch the default executor CLI. Omit to keep current.",
+                },
                 "default_model": {
                     "type": "string",
-                    "description": "New default executor model (alias or official ID). Omit to keep current.",
+                    "description": "New default model for the selected executor (alias or full ID). Omit to keep current.",
                 },
                 "fallback_models": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "New ordered fallback chain for rate limits. Omit to keep current.",
+                    "description": "New ordered rate-limit fallback chain for the selected executor. Omit to keep current.",
                 },
             },
         },
     },
     {
         "name": "workbuddy_get_models",
-        "description": "Show current default model, fallback chain, and recent rate-limit memory.",
+        "description": "Show current executor, per-executor default models, fallback chains, and recent rate-limit memory.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -665,22 +879,32 @@ TOOLS = [
 def tool_set_models(args):
     cfg = load_config()
     changed = []
+    if args.get("executor") is not None:
+        e = str(args["executor"]).strip().lower()
+        if e not in ("codebuddy", "opencode"):
+            raise ValueError("executor 只能是 codebuddy 或 opencode")
+        cfg["executor"] = e
+        changed.append("executor=%s" % e)
+    executor = cfg.get("executor", "codebuddy")
+    default_key = "opencode_default_model" if executor == "opencode" else "default_model"
+    chain_key = "opencode_fallback_models" if executor == "opencode" else "fallback_models"
+    resolver = resolve_opencode_model if executor == "opencode" else resolve_model
     if args.get("default_model") is not None:
-        resolved = resolve_model(args["default_model"])
+        resolved = resolver(args["default_model"])
         if resolved is None:
             raise ValueError("default_model 不能设为 auto/default")
-        cfg["default_model"] = resolved
-        changed.append("default_model=%s" % resolved)
+        cfg[default_key] = resolved
+        changed.append("%s=%s" % (default_key, resolved))
     if args.get("fallback_models") is not None:
         chain = []
         for m in args["fallback_models"]:
-            r = resolve_model(m)
+            r = resolver(m)
             if r and r not in chain:
                 chain.append(r)
         if not chain:
             raise ValueError("fallback_models 不能为空——清空回退链会让限流时无路可退")
-        cfg["fallback_models"] = chain
-        changed.append("fallback_models=%s" % chain)
+        cfg[chain_key] = chain
+        changed.append("%s=%s" % (chain_key, chain))
     if changed:
         save_config(cfg)
     return {"status": "ok", "changed": changed, "config": cfg}
@@ -691,7 +915,12 @@ def tool_get_models():
     ttl = float(cfg.get("rate_limit_memory_minutes", 10)) * 60
     now = time.monotonic()
     limited = [m for m, t in RATE_LIMIT_MEMORY.items() if now - t < ttl]
-    return {"config": cfg, "recently_rate_limited": limited}
+    return {
+        "executor": cfg.get("executor", "codebuddy"),
+        "config": cfg,
+        "recently_rate_limited": limited,
+        "note": "default_model/fallback_models 属 codebuddy；opencode_* 属 opencode",
+    }
 
 
 def handle_call(name, args):
@@ -708,10 +937,20 @@ def handle_call(name, args):
             raise ValueError("instruction 不能为空")
         timeout = min(int(args.get("timeout_seconds", 480)), 540)
         prompt = compose_prompt(args["type"], instruction)
-        model = resolve_model(args.get("model"))
+        executor = args.get("executor") or load_config().get("executor") or "codebuddy"
+        if executor == "auto":
+            executor = load_config().get("executor", "codebuddy")
+        if executor not in ("codebuddy", "opencode"):
+            raise ValueError("executor 只能是 codebuddy 或 opencode")
+        model_arg = resolve_model(args.get("model")) if args.get("model") not in (None, "auto") else None
+        if executor == "opencode":
+            model = resolve_opencode_model(model_arg) if model_arg else None
+        else:
+            model = model_arg
         resume = args.get("resume_session")
         detail = args.get("detail") or "auto"
-        result = run_codebuddy(prompt, repo_path, timeout, model=model, resume=resume)
+        result = run_task(prompt, repo_path, timeout, model=model, resume=resume,
+                          executor=executor)
         if resumed := (resume and result.get("session_id")):
             result["resumed_session"] = True
         # session chaining: always surface it so the planner can pass it back
@@ -759,7 +998,7 @@ def main():
                 "result": {
                     "protocolVersion": params.get("protocolVersion", PROTOCOL_VERSION),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "workbuddy-bridge", "version": "2.4.0"},
+                    "serverInfo": {"name": "workbuddy-bridge", "version": SERVER_VERSION},
                 },
             }
         elif method == "tools/list":

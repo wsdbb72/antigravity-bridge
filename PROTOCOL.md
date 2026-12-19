@@ -1,19 +1,20 @@
-# WorkBuddy Bridge（CLI 模式，v2.4）
+# WorkBuddy Bridge（CLI 模式，v2.5）
 
-Antigravity（规划端）⇄ MCP 桥 ⇄ **WorkBuddy Code CLI**（执行端，headless）
+Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，双执行器可选）
 
 ## 工作方式
 
-- Antigravity 的模型调用工具 `workbuddy_run_task(type, repo_path, instruction, timeout_seconds, model)`
-- 桥在 `repo_path` 下同步执行 `codebuddy -p "<任务提示词>" -y --output-format json [--model <model>]`
+- Antigravity 的模型调用工具 `workbuddy_run_task(type, repo_path, instruction, timeout_seconds, model, executor, resume_session, detail)`
+- `executor` 选执行器：`codebuddy`（WorkBuddy Code CLI，腾讯官方模型通道）或 `opencode`（OpenCode CLI，用户自己的 Anthropic/OpenAI/Google 等凭据）；不传则用配置的默认执行器
+- 桥在 `repo_path` 下同步执行（codebuddy: `-p "<提示词>" -y --output-format json`；opencode: `run --auto --archived --format json`）
 - CLI 执行完毕后，结果随工具调用直接返回——无轮询、无信箱
 - 任务提示词按 type 模板生成（write_code → 实现+自验证；review_code → 分级评审报告；general → 自由执行）
-- `model` 为可选参数，支持别名（见下），不传则用配置的默认模型
+- `model` 为可选参数，按执行器各自的别名表解析，不传则用该执行器配置的默认模型
 
 ## 依赖
 
-- `codebuddy` CLI：本机独立二进制 `~/.local/bin/codebuddy`（v2.191.3）
-- 登录认证：终端运行 `codebuddy` 进入交互模式后执行 `/login`
+- `codebuddy` CLI：本机独立二进制 `~/.local/bin/codebuddy`（v2.191.3）；登录：`codebuddy` 交互模式 `/login`
+- `opencode` CLI（可选执行器）：`~/.opencode/bin/opencode`（v2.6.5）；登录：`opencode auth login`
 - Antigravity MCP 配置：`~/.gemini/config/mcp_config.json` 中的 `workbuddy-bridge`（timeoutSeconds 600）
 - CLI 全局设置：`~/.codebuddy/settings.json`（reasoningEffort=max、alwaysThinkingEnabled、contextWindow=1m）
 
@@ -50,12 +51,15 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **WorkBuddy Code CLI**（执行端，h
 
 ## 模型配置管理
 
-配置文件：`/Users/julao/AGENT/workbuddy-bridge/config.json`（**热加载**，改完立即生效，无需重启）
+配置文件：`/Users/julao/AGENT/workbuddy-bridge/config.json`（**热加载**，改完立即生效，无需重启）。**两个执行器各自维护独立的默认模型与回退链**（模型命名空间不同）：
 
 ```json
 {
+  "executor": "codebuddy",
   "default_model": "deepseek-v4.1-flash",
   "fallback_models": ["glm-5.3-flash", "kimi-k3"],
+  "opencode_default_model": "opencode-go/deepseek-v4.1-flash",
+  "opencode_fallback_models": ["opencode-go/glm-5.3-flash"],
   "network_retries": 2,
   "network_backoff_seconds": [3, 8],
   "overload_retry_delay_seconds": 5,
@@ -64,8 +68,8 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **WorkBuddy Code CLI**（执行端，h
 ```
 
 也可以不碰文件，直接对话切换（Antigravity 调桥的 MCP 工具，同样支持别名）：
-- `workbuddy_set_models(default_model, fallback_models)` — 持久化并立即生效
-- `workbuddy_get_models` — 查看当前配置与 10 分钟内被限流的模型
+- `workbuddy_set_models(executor, default_model, fallback_models)` — 切换执行器 / 该执行器的默认模型与回退链，持久化并立即生效
+- `workbuddy_get_models` — 查看当前执行器、双方配置与 10 分钟内被限流的模型
 
 ## 模型别名解析
 
@@ -90,9 +94,22 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **WorkBuddy Code CLI**（执行端，h
 
 注：所有 deepseek 相关外号（含 pro）统一归到 flash——pro 在价格与性能上均全面落后。`custom-local:*` 原样透传（禁用回退）；无法识别的字符串也原样透传（由 CLI 报错）。
 
-## 执行器替换（如换 opencode 等其他 CLI）
+## 执行器（v2.5 起原生支持 opencode）
 
-架构不变：桥的执行层只有 `_run_once()` 一个函数与 CLI 耦合（命令构造 + JSON 事件解析，约 60 行）。换执行器只需替换该函数的命令与解析，故障分类/回退链/别名/配置管理全部复用。
+两个执行器由同一套故障分类/回退链/台账/报告机制驱动，差异只在命令构造与输出解析：
+
+| | codebuddy | opencode |
+|---|---|---|
+| 命令 | `codebuddy -p <prompt> -y --output-format json [--model] [-r <session>]` | `opencode run --auto --archived --format json [--model provider/model] [--session ses_x] <prompt>` |
+| 输出 | JSON 事件数组，取最终 result 事件 | NDJSON 事件流，递归提取 `text` 值与 `sessionID` |
+| 模型格式 | 官方 ID（见别名表） | `provider/model`（opencode-go/deepseek-v4.1-flash 等） |
+| 别名 | 全部口语别名（ds/glm/kimi/...） | **同一套别名复用**：先按 codebuddy 别名表归一化，再对 `opencode models` 实时列表做尾部匹配；另有 provider 别名（claude→anthropic/...）；已含 `/` 的字符串原样透传 |
+| 默认模型 | `default_model` | `opencode_default_model` |
+| 回退链 | `fallback_models` | `opencode_fallback_models` |
+| 会话续用 | `-r <session_id>` | `--session <session_id>` |
+| 限流记忆 | `codebuddy:<model>` | `opencode:<model>`（互不干扰） |
+
+opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时查询）；登录什么通道就有什么模型（当前 OpenCode 官方通道 = `opencode-go/*`，与 codebuddy 官方通道同名）。
 
 ## 超时与安全
 
@@ -108,3 +125,4 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **WorkBuddy Code CLI**（执行端，h
 - v2.2：执行台账 LEDGER.md（每次执行自动追加）+ workbuddy_read_ledger 查询工具
 - v2.3：效率优化——detail 精简返回 + 完整报告落盘、resume_session 会话续用（失效自动降级）、报告输出纪律
 - v2.4：评审修复——① 故障分类加误判防护（done 状态只信任单行输出的开头 40 字符 + 首行成功标志优先，长报告里提到 429/SSL 不再误触发回退重跑）；② 空回退链不再崩溃（set_models 拒绝空链 + 手改坏配置时单次失败如实返回）；③ 超时改为击杀整个进程组（Popen + killpg，CLI 孙进程不再残留）；④ repo_path 预校验（不再误报"CLI 未安装"）、空 instruction 拒绝；⑤ stderr 中的认证提示也能识别；⑥ 报告文件名加毫秒防同秒覆盖；⑦ 限流记忆自动清理；⑧ 客户端断开（BrokenPipe）优雅退出
+- v2.5：opencode 执行器支持——`executor` 参数（run_task 每次可选 / set_models 切默认）；双执行器独立默认模型与回退链；opencode 别名复用 codebuddy 别名表 + 实时模型列表尾部匹配；NDJSON 递归提取（text 嵌套在 part 中）；`--session` 会话续用；限流记忆按执行器分键；认证提示按执行器给出对应登录指引。已验证：真实 E2E（默认模型执行 / 会话续用暗号测试 4s 命中）、27 项回归全过
