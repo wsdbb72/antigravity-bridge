@@ -40,7 +40,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.8.0"
+SERVER_VERSION = "2.8.1"
 CODEBUDDY_BIN = "codebuddy"
 # GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
 # be absent from PATH: fall back to the well-known install locations.
@@ -549,10 +549,16 @@ def _timeout_result(timeout, started, proc, out, err, executor):
     partial_text = (partial_text or "").strip()
     if partial_text == "(no output)":
         partial_text = ""
+    # Cap what goes back into the planner's context: a chatty CLI can emit
+    # hundreds of KB before the timeout. The full report is not preserved
+    # beyond this cap (timeout progress output is diagnostic, not deliverable).
+    if len(partial_text) > 4000:
+        partial_text = partial_text[:4000] + "\n…（部分输出已截断）"
     message = (
         "Task did not finish within %ds. The CLI process tree was terminated. "
-        "Split the task into smaller steps, or increase timeout_seconds (max 1800)."
-        % timeout
+        "Split the task into smaller steps, increase timeout_seconds (sync cap 1800), "
+        "or re-run with background=true (cap background_max_seconds, default 6h) "
+        "and poll with workbuddy_poll_jobs." % timeout
     )
     if partial_text:
         result_text = (
@@ -1409,6 +1415,22 @@ def _job_summary(st, full=False):
     return out
 
 
+def _prune_old_jobs(max_age_days=7):
+    """Delete finished job files (and their logs) older than max_age_days to
+    keep jobs/ from growing without bound. Best-effort, never raises."""
+    cutoff = time.time() - max_age_days * 86400
+    try:
+        for fn in os.listdir(JOBS_DIR):
+            path = os.path.join(JOBS_DIR, fn)
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
 def tool_poll_jobs(args):
     job_id = args.get("job_id")
     if job_id:
@@ -1419,13 +1441,16 @@ def tool_poll_jobs(args):
     last_n = min(int(args.get("last_n", 5)), 20)
     if not os.path.isdir(JOBS_DIR):
         return {"jobs": [], "message": "暂无后台任务"}
+    _prune_old_jobs()
     ids = sorted((fn[:-5] for fn in os.listdir(JOBS_DIR)
                   if fn.endswith(".json")), reverse=True)
     jobs = []
     for jid in ids[:last_n]:
         st = _load_job(jid)
         if st:
-            jobs.append(_job_summary(st, full=(st.get("status") not in ("queued", "running"))))
+            # list mode is always summary-only: full results are per-job
+            # (job_id param), otherwise 5 finished jobs ≈ 20k chars per poll
+            jobs.append(_job_summary(st, full=False))
     return {"jobs": jobs}
 
 
@@ -1537,6 +1562,14 @@ def handle_call(name, args):
         if not instruction:
             raise ValueError("instruction 不能为空")
         compose_prompt(args.get("type") or "", instruction)  # validates type
+        # fail fast on a bad executor: otherwise the mistake only surfaces
+        # when the worker starts, discovered one poll later
+        cfg0 = load_config()
+        executor0 = args.get("executor") or cfg0.get("executor") or "codebuddy"
+        if executor0 == "auto":
+            executor0 = cfg0.get("executor", "codebuddy")
+        if executor0 not in ("codebuddy", "opencode"):
+            raise ValueError("executor 只能是 codebuddy 或 opencode")
         timeout = min(int(args.get("timeout_seconds", 600)), 1800)
         if args.get("background"):
             return _spawn_background_job(args, timeout)

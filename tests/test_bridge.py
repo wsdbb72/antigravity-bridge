@@ -302,7 +302,7 @@ check("timeout session_id extracted", r.get("session_id") == "ses_timeout1", r)
 check("timeout partial output preserved",
       "部分输出内容" in (r.get("partial_output") or "")
       and "部分输出内容" in (r.get("result") or ""), r)
-check("timeout message mentions max 1800", "(max 1800)" in (r.get("message") or ""), r.get("message"))
+check("timeout message mentions sync cap 1800", "sync cap 1800" in (r.get("message") or ""), r.get("message"))
 
 # --- 11. v2.7.0: auth keyword false-positive guard on long success output ---
 long_text = ("评审结论：/login 与 unauthorized 只是文档中的示例说明。" * 30)
@@ -384,6 +384,28 @@ rsync = B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/t
 check("sync path runs inline (no job file)",
       rsync.get("status") == "done" and "job_id" not in rsync, rsync)
 B._run_once = orig
+
+# --- 13. v2.8.1: review fixes ---
+# partial_output cap on timeout results
+tr = B._timeout_result(60, time.time() - 1, None, "x" * 9999, "", "codebuddy")
+check("timeout partial_output capped", len(tr.get("partial_output", "")) <= 4100,
+      len(tr.get("partial_output", "")))
+check("timeout message mentions background", "background=true" in tr.get("message", ""), tr.get("message"))
+# poll list mode is summary-only
+lst = B.tool_poll_jobs({"last_n": 5})
+done_jobs = [j for j in lst.get("jobs", []) if j.get("job_id") == job_id]
+check("poll list summary-only (no full result)",
+      done_jobs and "result" not in done_jobs[0] and "result_summary" in done_jobs[0],
+      done_jobs)
+# bad executor fails fast on background spawn (no job file created)
+jobs_before = set(os.listdir(B.JOBS_DIR))
+try:
+    B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/tmp",
+                  "instruction": "x", "background": True, "executor": "typo"})
+    check("bad executor rejected at spawn", False)
+except ValueError:
+    check("bad executor rejected at spawn", True)
+check("no job file for rejected spawn", set(os.listdir(B.JOBS_DIR)) == jobs_before)
 
 print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))
 for f in FAIL: print("  FAIL:", f)
