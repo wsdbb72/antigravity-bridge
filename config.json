@@ -1,5 +1,5 @@
 {
-  "executor": "codebuddy",
+  "executor": "opencode",
   "default_model": "deepseek-v4.1-flash",
   "fallback_models": [
     "glm-5.3-flash",
