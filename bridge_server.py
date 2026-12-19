@@ -38,7 +38,7 @@ import sys
 import time
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.6.0"
+SERVER_VERSION = "2.6.1"
 CODEBUDDY_BIN = "codebuddy"
 OPENCODE_BIN = "opencode"
 OPENCODE_FALLBACK_BIN = os.path.expanduser("~/.opencode/bin/opencode")
@@ -1110,7 +1110,9 @@ def main():
         elif method == "tools/call":
             params = msg.get("params") or {}
             try:
-                result = handle_call(params.get("name"), params.get("args") or {})
+                # MCP spec field is "arguments"; "args" kept as a legacy fallback
+                result = handle_call(params.get("name"),
+                                     params.get("arguments") or params.get("args") or {})
                 resp = {
                     "jsonrpc": "2.0",
                     "id": req_id,
