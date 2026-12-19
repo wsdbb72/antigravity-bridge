@@ -7,7 +7,7 @@ Antigravity 通过 MCP 工具委派编码/审码任务，桥调用本机执行�
 ## 功能特性
 
 - **双执行器**：`codebuddy` 与 `opencode`，单次调用可选或全局切换；两者各自独立维护默认模型与限流回退链
-- **任务槽位路由**（opencode）：不传模型时按任务类型自动选槽——编码任务 → `code` 槽，杂活 → `general` 槽，`model="free"` 直达零成本槽
+- **任务槽位路由 + 免费模型预分类**（opencode）：不传模型时先由零成本模型判断任务真实类型再指派——编码任务 → `code` 槽，杂活 → `general` 槽，无脑活直接在免费模型上执行；规划端误标类型会被自动纠偏（返回值带 `routed_by` 审计）
 - **MCP stdio server**：4 个工具 —— `workbuddy_run_task` / `workbuddy_set_models` / `workbuddy_get_models` / `workbuddy_read_ledger`
 - **故障分类恢复**：硬限流（沿回退链换模型）、软过载（同模型延迟重试）、网络抖动（退避重试）、认证失败
 - **限流记忆**：近期被限流的模型 10 分钟内自动跳过（按执行器分键）
@@ -67,4 +67,4 @@ git clone https://github.com/wsdbb72/antigravity-bridge.git
 
 ## 版本
 
-v2.5.0
+v2.6.0

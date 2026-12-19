@@ -1,4 +1,4 @@
-# WorkBuddy Bridge（CLI 模式，v2.5）
+# WorkBuddy Bridge（CLI 模式，v2.6）
 
 Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，双执行器可选）
 
@@ -111,17 +111,21 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 
 opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时查询）；登录什么通道就有什么模型（当前 OpenCode 官方通道 = `opencode-go/*`，与 codebuddy 官方通道同名）。
 
-### opencode 任务槽位路由（v2.5.1）
+### opencode 任务槽位路由（v2.6）
 
-`opencode_model_slots` 配置三个槽位，run_task **不传 model 时按任务类型自动选槽**：
+`opencode_model_slots` 配置三个槽位；run_task **不传 model 时先用零成本槽做一次预分类**，再按判断结果指派：
 
 | 槽位 | 触发条件 | 当前配置 |
 |---|---|---|
-| `code` | type=write_code / review_code（审代码、写实现、改测试） | `opencode-go/deepseek-v4.1-flash`（编码质量最高，单价低） |
-| `general` | type=general（查资料、总结、长文档等非编码杂活） | `opencode-go/hy4-flash`（单价最低 + 1M 上下文，输入为主成本约 DeepSeek 一半） |
-| `free` | `model="free"`（别名：免费/零成本）显式指定 | `opencode-go/subq-savant-1.4-free`（格式转换、跑脚本验证等无脑活零成本） |
+| `code` | 分类器判定为编码任务（写代码/改代码/审代码/跑测试） | `opencode-go/deepseek-v4.1-flash`（编码质量最高，单价低） |
+| `general` | 分类器判定为非编码杂活（查资料、总结、长文档） | `opencode-go/hy4-flash`（单价最低 + 1M 上下文，输入为主成本约 DeepSeek 一半） |
+| `free` | 分类器判定为无脑活（格式转换、简单脚本）→ **直接在免费模型上执行** | `opencode-go/subq-savant-1.4-free` |
 
-显式传 model（别名或全 ID）总是优先于槽位路由。槽位可用 `workbuddy_set_models(opencode_slots={code, general, free})` 热更新。
+**预分类防误判**：规划端声明的任务类型可能出错（把编码任务标成 general、把翻译杂活标成 write_code）。桥先花几秒让免费模型按指令内容判断真实类型（code / general / free 三选一），按判断结果路由；返回值带 `routed_by`（`classifier:code` / `classifier:free` / `declared:code` / `explicit`）可审计。
+
+- 分类调用失败/超时/输出不可解析 → **退回按声明类型路由**（原有行为），不会卡死任务
+- 分类调用自身零成本（free 槽），耗时计入总 timeout 预算（上限 60s，实际约 3-9s）
+- 显式传 model（别名或全 ID）完全跳过分类与槽位路由；开关：`opencode_auto_classify`（默认开），分类超时 `opencode_classify_timeout_seconds`
 
 ## 超时与安全
 
@@ -139,3 +143,4 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.4：评审修复——① 故障分类加误判防护（done 状态只信任单行输出的开头 40 字符 + 首行成功标志优先，长报告里提到 429/SSL 不再误触发回退重跑）；② 空回退链不再崩溃（set_models 拒绝空链 + 手改坏配置时单次失败如实返回）；③ 超时改为击杀整个进程组（Popen + killpg，CLI 孙进程不再残留）；④ repo_path 预校验（不再误报"CLI 未安装"）、空 instruction 拒绝；⑤ stderr 中的认证提示也能识别；⑥ 报告文件名加毫秒防同秒覆盖；⑦ 限流记忆自动清理；⑧ 客户端断开（BrokenPipe）优雅退出
 - v2.5：opencode 执行器支持——`executor` 参数（run_task 每次可选 / set_models 切默认）；双执行器独立默认模型与回退链；opencode 别名复用 codebuddy 别名表 + 实时模型列表尾部匹配；NDJSON 递归提取（text 嵌套在 part 中）；`--session` 会话续用；限流记忆按执行器分键；认证提示按执行器给出对应登录指引。已验证：真实 E2E（默认模型执行 / 会话续用暗号测试 4s 命中）、27 项回归全过
 - v2.5.1：opencode 任务槽位路由——`opencode_model_slots`（code/general/free 三槽），run_task 不传 model 时按任务类型自动选槽，`model="free"` 直达零成本槽；`workbuddy_set_models(opencode_slots=...)` 热更新。34 项回归全过 + free 槽真实 E2E 通过
+- v2.6：免费模型预分类——不传 model 时先由 free 槽判断任务真实类型再指派（防规划端误标类型）；判定 free 的任务直接在免费模型上执行；分类失败退回声明类型路由；返回值加 `routed_by` 审计字段。双向纠偏真实 E2E 通过（伪 general 编码任务→code 槽、伪 write_code 翻译→free 槽），37 项回归全过

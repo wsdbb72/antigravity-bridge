@@ -14,6 +14,8 @@
     "general": "opencode-go/hy4-flash",
     "free": "opencode-go/subq-savant-1.4-free"
   },
+  "opencode_auto_classify": true,
+  "opencode_classify_timeout_seconds": 60,
   "network_retries": 2,
   "network_backoff_seconds": [
     3,

@@ -38,7 +38,7 @@ import sys
 import time
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.5.0"
+SERVER_VERSION = "2.6.0"
 CODEBUDDY_BIN = "codebuddy"
 OPENCODE_BIN = "opencode"
 OPENCODE_FALLBACK_BIN = os.path.expanduser("~/.opencode/bin/opencode")
@@ -56,6 +56,10 @@ DEFAULT_CONFIG = {
     # opencode task-slot routing: code = write_code/review_code, general = the rest,
     # free = zero-cost models reachable via model="free"
     "opencode_model_slots": {},
+    # pre-classify with the free slot before slot routing (guards against a
+    # miscategorized task from the planner); disable to route by declared type
+    "opencode_auto_classify": True,
+    "opencode_classify_timeout_seconds": 60,
     "network_retries": 2,
     "network_backoff_seconds": [3, 8],
     "overload_retry_delay_seconds": 5,
@@ -551,6 +555,48 @@ def _classify(result):
     return None  # success
 
 
+CLASSIFY_PROMPT = (
+    "你是任务分类器。根据下面声明的任务类型与指令内容，判断该任务真正属于哪一类，"
+    "只回答一个词，不要任何其他内容：\n"
+    "- code：需要写代码、改代码、审代码、跑构建或测试等编码工作\n"
+    "- general：查资料、总结、写文档、分析对比等非编码工作\n"
+    "- free：格式转换、简单脚本执行、机械改写等免费模型即可胜任的无脑活\n\n"
+    "声明类型：{declared}\n"
+    "指令：{instruction}"
+)
+
+
+def classify_slot(instruction, declared_type, timeout, repo_path):
+    """Ask the free slot model to judge the real task category before slot
+    routing. Returns 'code' | 'general' | 'free', or None on any failure
+    (fallback: route by the planner's declared type). Never retries."""
+    cfg = load_config()
+    slots = cfg.get("opencode_model_slots") or {}
+    judge_model = slots.get("free")
+    if not judge_model:
+        return None
+    declared = {"write_code": "write_code（编码）", "review_code": "review_code（编码评审）"}.get(
+        declared_type, "general（非编码）")
+    prompt = CLASSIFY_PROMPT.format(declared=declared,
+                                    instruction=instruction[:1500])
+    try:
+        result = _run_once(prompt, repo_path, int(timeout), model=judge_model,
+                           executor="opencode")
+    except Exception:
+        return None
+    text = (result.get("result") or "").strip().lower()
+    if not text or result.get("status") != "done":
+        return None
+    first = text.splitlines()[0] if text else ""
+    if "free" in first or "免费" in first or "零成本" in first:
+        return "free"
+    if "code" in first or "编码" in first:
+        return "code"
+    if "general" in first or "杂" in first or "一般" in first:
+        return "general"
+    return None
+
+
 def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
              resume=None, executor="codebuddy"):
     """Run with failure classification and recovery. All recovery attempts
@@ -980,20 +1026,35 @@ def handle_call(name, args):
         if executor not in ("codebuddy", "opencode"):
             raise ValueError("executor 只能是 codebuddy 或 opencode")
         model_arg = resolve_model(args.get("model")) if args.get("model") not in (None, "auto") else None
+        routed_by = None
         if executor == "opencode":
             if model_arg:
                 model = resolve_opencode_model(model_arg)
+                routed_by = "explicit"
             else:
-                # slot routing: coding subtasks vs everything else
+                # slot routing; optionally pre-classify with the free slot to
+                # catch a miscategorized task from the planner
                 slots = cfg.get("opencode_model_slots") or {}
-                slot_key = "code" if args["type"] in ("write_code", "review_code") else "general"
-                model = slots.get(slot_key) or cfg.get("opencode_default_model")
+                declared = "code" if args["type"] in ("write_code", "review_code") else "general"
+                verdict = None
+                if cfg.get("opencode_auto_classify", True):
+                    verdict = classify_slot(
+                        instruction, args["type"],
+                        min(int(cfg.get("opencode_classify_timeout_seconds", 60)), max(timeout // 4, 20)),
+                        repo_path)
+                if verdict in ("code", "general", "free"):
+                    model = slots.get(verdict)
+                else:
+                    model = slots.get(declared) or cfg.get("opencode_default_model")
+                routed_by = "classifier:%s" % verdict if verdict else "declared:%s" % declared
         else:
             model = model_arg
         resume = args.get("resume_session")
         detail = args.get("detail") or "auto"
         result = run_task(prompt, repo_path, timeout, model=model, resume=resume,
                           executor=executor)
+        if routed_by:
+            result["routed_by"] = routed_by
         if resumed := (resume and result.get("session_id")):
             result["resumed_session"] = True
         # session chaining: always surface it so the planner can pass it back
