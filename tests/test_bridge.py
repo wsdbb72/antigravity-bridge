@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Regression tests (mocked CLI): core v2.4 behaviour + opencode executor,
+slot routing, pre-classification and MCP-layer handling. Runs offline and
+never touches the real config / ledger / reports. Exit code 1 on failure."""
+import json, os, sys, types
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import bridge_server as B
+
+# --- 0. isolation: never touch the real config / ledger / reports ---
+import os, shutil, tempfile
+_TMP = tempfile.mkdtemp(prefix="bridge_test_")
+shutil.copy(B.CONFIG_PATH, os.path.join(_TMP, "config.json"))
+B.CONFIG_PATH = os.path.join(_TMP, "config.json")
+B.LEDGER_PATH = os.path.join(_TMP, "LEDGER.md")
+B.REPORTS_DIR = os.path.join(_TMP, "reports")
+os.makedirs(B.REPORTS_DIR, exist_ok=True)
+
+PASS, FAIL = [], []
+def check(name, cond, extra=""):
+    (PASS if cond else FAIL).append(name + (" :: " + str(extra) if extra and not cond else ""))
+
+# --- 1. v2.4 core: model aliases intact ---
+check("codebuddy bin resolvable", bool(B._codebuddy_bin()))
+check("opencode bin resolvable", bool(B._opencode_bin()))
+check("alias ds", B.resolve_model("ds") == "deepseek-v4.1-flash")
+check("alias 深度求索", B.resolve_model("深度求索") == "deepseek-v4.1-flash")
+check("alias auto->None", B.resolve_model("auto") is None)
+check("alias glm53flash", B.resolve_model("glm53flash") == "glm-5.3-flash")
+check("custom-local passthrough", B.resolve_model("custom-local:foo") == "custom-local:foo")
+
+# --- 2. opencode model resolution ---
+check("oc slash passthrough", B.resolve_opencode_model("anthropic/claude-x") == "anthropic/claude-x")
+models = B._opencode_models()
+print("live opencode models (first 5):", models[:5])
+prov = B.OPENCODE_PROVIDER_ALIASES.get("claude")
+check("oc provider alias claude", prov == "anthropic")
+r = B.resolve_opencode_model("claude")
+check("oc claude resolves or passthrough", isinstance(r, str) and (r.startswith("anthropic/") or "/" in r), r)
+r2 = B.resolve_opencode_model("totally-unknown-model")
+check("oc unknown passthrough", r2 == "totally-unknown-model")
+
+# --- 3. _run_once opencode NDJSON parsing (mock Popen) ---
+class FakeProc:
+    def __init__(self, out, err="", rc=0):
+        self._out, self._err, self._rc = out, err, rc
+        self.pid = 12345
+        self.returncode = rc
+    def communicate(self, timeout=None):
+        return self._out, self._err
+    def kill(self): pass
+
+ndjson = "\n".join([
+    json.dumps({"type":"step_start","sessionID":"ses_abc123","parts":[]}),
+    json.dumps({"type":"text","text":"第一行结论：修复完成。"}),
+    json.dumps({"type":"text","text":"- 改动了 a.py\n- 测试通过"}),
+])
+orig_popen = B.subprocess.Popen
+B.subprocess.Popen = lambda cmd, **kw: FakeProc(ndjson)
+# fake bin exists check
+B._opencode_bin = lambda: "/fake/opencode"
+r = B._run_once("hi", "/tmp", 60, model=None, executor="opencode")
+B.subprocess.Popen = orig_popen
+check("oc ndjson status done", r.get("status") == "done", r)
+check("oc ndjson session", r.get("session_id") == "ses_abc123", r)
+check("oc ndjson text", "修复完成" in (r.get("result") or ""), r.get("result"))
+
+# auth failure classification for opencode
+B.subprocess.Popen = lambda cmd, **kw: FakeProc("", "Error: not authenticated. Run opencode auth login", 1)
+r = B._run_once("hi", "/tmp", 60, model=None, executor="opencode")
+B.subprocess.Popen = orig_popen
+check("oc auth detected", r.get("status") == "auth_required", r)
+check("oc auth msg mentions auth login", "opencode auth login" in (r.get("message") or ""), r.get("message"))
+
+# --- 4. run_task executor wiring (mock _run_once) ---
+B.RATE_LIMIT_MEMORY.clear()
+calls = []
+def fake_run_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    calls.append((executor, model, resume))
+    if model == "m1":
+        return {"status": "error", "result": "rate limit exceeded", "duration_seconds": 1}
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1, "session_id": "s1"}
+orig = B._run_once
+B._run_once = fake_run_once
+r = B.run_task("p", "/tmp", 100, model="m1", fallback_chain=["m2"], executor="opencode")
+B._run_once = orig
+check("rt oc fallback walked", [c[1] for c in calls] == ["m1", "m2"], calls)
+check("rt oc executor tag", r.get("executor") == "opencode")
+check("rt oc rl memory key", "opencode:m1" in B.RATE_LIMIT_MEMORY, dict(B.RATE_LIMIT_MEMORY))
+
+# codebuddy rl memory key unchanged
+B.RATE_LIMIT_MEMORY.clear()
+calls.clear()
+def fake_run_once2(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    calls.append((executor, model))
+    if model == "deepseek-v4.1-flash":
+        return {"status": "error", "result": "rate limit exceeded", "duration_seconds": 1}
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1, "session_id": "s2"}
+B._run_once = fake_run_once2
+B.run_task("p", "/tmp", 100, model="deepseek-v4.1-flash", executor="codebuddy")
+B._run_once = orig
+check("rt cb key", "codebuddy:deepseek-v4.1-flash" in B.RATE_LIMIT_MEMORY, dict(B.RATE_LIMIT_MEMORY))
+
+# --- 5. MCP layer end-to-end via handle_call ---
+B.RATE_LIMIT_MEMORY.clear()
+r = B.tool_get_models()
+check("gm has executor", r.get("executor") in ("codebuddy", "opencode") and r.get("executor") == B.load_config().get("executor", "codebuddy"))
+
+r = B.tool_set_models({"executor": "opencode", "default_model": "claude", "fallback_models": ["gpt"]})
+cfg = r["config"]
+check("sm executor switched", cfg["executor"] == "opencode")
+check("sm oc default set", isinstance(cfg.get("opencode_default_model"), str) and cfg["opencode_default_model"], cfg.get("opencode_default_model"))
+check("sm oc fallback set", isinstance(cfg.get("opencode_fallback_models"), list) and len(cfg["opencode_fallback_models"]) == 1)
+r = B.tool_set_models({"executor": "codebuddy"})
+check("sm back to codebuddy", B.load_config()["executor"] == "codebuddy")
+# restore original config
+B.tool_set_models({"default_model": "deepseek-v4.1-flash", "fallback_models": ["glm-5.3-flash", "kimi-k3"]})
+B.tool_set_models({"executor": "opencode", "default_model": "opencode-go/deepseek-v4.1-flash",
+                   "fallback_models": ["opencode-go/glm-5.3-flash"]})
+B.tool_set_models({"executor": "codebuddy"})
+
+try:
+    B.tool_set_models({"executor": "o3"})
+    check("sm rejects bad executor", False)
+except ValueError:
+    check("sm rejects bad executor", True)
+
+# --- 6. classify regression (v2.4) ---
+check("cls done long report not misclassified",
+      B._classify({"status": "done", "result": "评审结论：该模块在 429 场景下需要处理 SSL 重试。" * 5}) is None)
+check("cls done one-liner rate limit",
+      B._classify({"status": "done", "result": "rate limit exceeded"}) == "rate_limit_hard")
+check("cls error network", B._classify({"status": "error", "result": "fetch failed"}) == "network")
+
+# --- 7. opencode slot routing + free-model pre-classification ---
+B.append_ledger = lambda *a, **k: None  # keep ledger clean during mocked runs
+B.RATE_LIMIT_MEMORY.clear()
+slots = B.load_config().get("opencode_model_slots") or {}
+seen = []
+n_classify = [0]
+
+def fake_slot(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    if "任务分类器" in prompt:
+        n_classify[0] += 1
+        ans = fake_slot.next_answer
+        if ans is None:
+            return {"status": "error", "result": "boom", "duration_seconds": 1}
+        return {"status": "done", "result": ans, "duration_seconds": 1, "session_id": None}
+    seen.append(model)
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1, "session_id": "x"}
+
+B._run_once = fake_slot
+orig = B._run_once  # keep a ref for later restores
+
+# declared general, classifier says code -> routed to code slot
+fake_slot.next_answer = "code"
+r_cls = B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/tmp",
+              "instruction": "x", "executor": "opencode"})
+r1 = seen[-1]
+check("cls verdict code overrides declared", r1 == slots.get("code"), (r1, slots))
+check("result carries model actually used", r_cls.get("model") == slots.get("code"), r_cls.get("model"))
+check("result carries routed_by", r_cls.get("routed_by") == "classifier:code", r_cls.get("routed_by"))
+
+# declared write_code, classifier says free -> executed on free slot
+fake_slot.next_answer = "free"
+r = B.handle_call("workbuddy_run_task", {"type": "write_code", "repo_path": "/tmp",
+                  "instruction": "x", "executor": "opencode"})
+check("cls verdict free executes on free slot", seen[-1] == slots.get("free"), (seen[-1], slots))
+check("cls routed_by recorded", r.get("routed_by") == "classifier:free", r.get("routed_by"))
+
+# classifier answers garbage -> fallback to declared slot
+fake_slot.next_answer = "我不知道"
+B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/tmp",
+              "instruction": "x", "executor": "opencode"})
+check("cls garbage falls back to declared", seen[-1] == slots.get("general"), (seen[-1], slots))
+
+# classifier errors -> fallback to declared slot
+fake_slot.next_answer = None
+B.handle_call("workbuddy_run_task", {"type": "review_code", "repo_path": "/tmp",
+              "instruction": "x", "executor": "opencode"})
+check("cls error falls back to declared", seen[-1] == slots.get("code"), (seen[-1], slots))
+
+# explicit model -> no classification call at all
+before = n_classify[0]
+B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/tmp",
+              "instruction": "x", "executor": "opencode", "model": "ds"})
+check("explicit skips classifier", n_classify[0] == before)
+r = B.handle_call("workbuddy_run_task", {"type": "general", "repo_path": "/tmp",
+                  "instruction": "x", "executor": "opencode", "model": "free"})
+check("explicit free alias", seen[-1] == slots.get("free"), (seen[-1], slots))
+check("explicit routed_by", r.get("routed_by") == "explicit", r.get("routed_by"))
+B._run_once = orig
+
+r = B.tool_set_models({"opencode_slots": {"free": "opencode/muse-ember-1.1-free"}})
+check("set_models slots update", r["config"]["opencode_model_slots"]["free"] == "opencode/muse-ember-1.1-free")
+B.tool_set_models({"opencode_slots": {"free": "opencode-go/subq-savant-1.4-free"}})
+try:
+    B.tool_set_models({"opencode_slots": {"bad": "x"}})
+    check("set_models rejects bad slot key", False)
+except ValueError:
+    check("set_models rejects bad slot key", True)
+
+print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))
+for f in FAIL: print("  FAIL:", f)
+sys.exit(1 if FAIL else 0)

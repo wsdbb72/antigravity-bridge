@@ -144,3 +144,6 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.5：opencode 执行器支持——`executor` 参数（run_task 每次可选 / set_models 切默认）；双执行器独立默认模型与回退链；opencode 别名复用 codebuddy 别名表 + 实时模型列表尾部匹配；NDJSON 递归提取（text 嵌套在 part 中）；`--session` 会话续用；限流记忆按执行器分键；认证提示按执行器给出对应登录指引。已验证：真实 E2E（默认模型执行 / 会话续用暗号测试 4s 命中）、27 项回归全过
 - v2.5.1：opencode 任务槽位路由——`opencode_model_slots`（code/general/free 三槽），run_task 不传 model 时按任务类型自动选槽，`model="free"` 直达零成本槽；`workbuddy_set_models(opencode_slots=...)` 热更新。34 项回归全过 + free 槽真实 E2E 通过
 - v2.6：免费模型预分类——不传 model 时先由 free 槽判断任务真实类型再指派（防规划端误标类型）；判定 free 的任务直接在免费模型上执行；分类失败退回声明类型路由；返回值加 `routed_by` 审计字段。双向纠偏真实 E2E 通过（伪 general 编码任务→code 槽、伪 write_code 翻译→free 槽），37 项回归全过
+- v2.6.1：**修复 MCP 协议参数字段**——规范中 `tools/call` 的参数字段是 `arguments`，桥原先只读 `args`，导致真实客户端（Antigravity）的每次调用都收到空参数并报 `KeyError: 'repo_path'`。现优先读 `arguments` 并兼容 `args`。（此前自测直接调函数绕过了协议层，所以没暴露）
+- v2.6.2：**修复子进程挂死**——执行器 CLI 继承了桥的 stdin（即 MCP 持久连接，永不关闭），`opencode run` 在其中等待 EOF 而永久挂起。所有 CLI 子进程改为 `stdin=DEVNULL`。用「stdin 全程保持开启」的忠实模拟复现并验证修复（7.4s 完成）
+- v2.6.3：复检加固——① `opencode models` 查询同样断开 stdin（避免吞掉 MCP 流中的协议报文）；② codebuddy 二进制增加兜底路径 `~/.local/bin/codebuddy`（图形应用启动的桥不加载 `~/.zshrc`，PATH 中没有该目录时会误报“CLI 未安装”）；③ 返回值始终携带实际使用的 `model`（此前仅在发生回退/重试时才带 `attempts`，一次成功时无法审计用了哪个模型）；④ 回归测试与 E2E 脚本纳入仓库 `tests/`，测试与真实配置/台账/报告完全隔离。在「精简 PATH + 系统 Python 3.9」的图形应用环境下双执行器真实 E2E 通过，41 项回归全过

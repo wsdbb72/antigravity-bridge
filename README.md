@@ -65,6 +65,16 @@ git clone https://github.com/wsdbb72/antigravity-bridge.git
 
 完整协议（工具参数、任务类型、双执行器差异、故障恢复机制、委派规则模板）见 [PROTOCOL.md](PROTOCOL.md)；粘贴到 Antigravity 新会话的上下文简报见 [ANTIGRAVITY_BRIEF.md](ANTIGRAVITY_BRIEF.md)。
 
+## 测试
+
+```bash
+python3 tests/test_bridge.py                       # 离线回归（mock CLI，不碰真实配置）
+python3 tests/e2e_mcp.py /tmp list,auto,alias,badpath   # 真实 E2E（走完整 MCP stdio，会消耗少量额度）
+python3 tests/e2e_mcp.py /tmp resume,codebuddy     # 会话续用 / codebuddy 通道
+```
+
+E2E 脚本在调用期间保持 stdin 开启，复现 MCP 客户端（如 Antigravity）的持久连接方式；回归测试对配置、台账、报告目录做了隔离，不会改动真实文件。
+
 ## 版本
 
-v2.6.0
+v2.6.3

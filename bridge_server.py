@@ -38,8 +38,14 @@ import sys
 import time
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.6.2"
+SERVER_VERSION = "2.6.3"
 CODEBUDDY_BIN = "codebuddy"
+# GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
+# be absent from PATH: fall back to the well-known install locations.
+CODEBUDDY_FALLBACK_BINS = (
+    os.path.expanduser("~/.local/bin/codebuddy"),
+    os.path.expanduser("~/.opencode/bin/codebuddy"),
+)
 OPENCODE_BIN = "opencode"
 OPENCODE_FALLBACK_BIN = os.path.expanduser("~/.opencode/bin/opencode")
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -182,6 +188,18 @@ OPENCODE_PROVIDER_ALIASES = {
 _OPENCODE_MODELS_CACHE = {"ts": 0.0, "models": []}
 
 
+def _codebuddy_bin():
+    """Locate the codebuddy CLI even when launched from a GUI app whose PATH
+    lacks ~/.local/bin (mirrors _opencode_bin)."""
+    found = shutil.which(CODEBUDDY_BIN)
+    if found:
+        return found
+    for cand in CODEBUDDY_FALLBACK_BINS:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def _opencode_bin():
     found = shutil.which(OPENCODE_BIN)
     if found:
@@ -204,6 +222,7 @@ def _opencode_models():
         proc = subprocess.run(
             [bin_path, "models"],
             capture_output=True, text=True, timeout=30,
+            stdin=subprocess.DEVNULL,  # same reason as _run_once: never touch the MCP stream
         )
         raw = (proc.stdout or "").strip()
         if not raw:
@@ -359,7 +378,13 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
             cmd += ["--session", resume]
         cmd.append(prompt)
     else:
-        cmd = [CODEBUDDY_BIN, "-p", prompt, "-y", "--output-format", "json"]
+        cb_path = _codebuddy_bin()
+        if not cb_path:
+            return {
+                "status": "error",
+                "message": "codebuddy CLI not found on PATH. Install: npm install -g @tencent-ai/codebuddy-code",
+            }
+        cmd = [cb_path, "-p", prompt, "-y", "--output-format", "json"]
         if model:
             cmd += ["--model", model]
         if resume:
@@ -714,6 +739,15 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
         break  # other / hung
 
     result["executor"] = executor
+    # Always surface the model that actually ran, even on a clean first-attempt
+    # success (attempts is only attached when recovery happened), so the
+    # planner can audit the routing against `routed_by` and the ledger.
+    if model:
+        result["model"] = model
+    else:  # no model pinned: the CLI's own default
+        result["model"] = load_config().get(
+            "opencode_default_model" if executor == "opencode" else "default_model")
+        result["model_source"] = "cli_default"
 
     if skipped_primary:
         result["primary_skipped"] = skipped_primary
