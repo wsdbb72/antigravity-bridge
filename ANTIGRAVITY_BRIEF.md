@@ -1,14 +1,14 @@
 # WorkBuddy 桥 · 会话上下文简报（粘贴给 Antigravity）
 
 ## 背景一句话
-本机有一条 Antigravity（你，规划端）→ MCP 桥 `workbuddy-bridge` → WorkBuddy Code CLI（执行端）的委派链路。你负责规划/拆步/验收，实际写代码和评审由桥下发执行。
+本机有一条 Antigravity（你，规划端）→ MCP 桥 `workbuddy-bridge` → 编码执行器 CLI（headless）的委派链路。你负责规划/拆步/验收，实际写代码和评审由桥下发执行。
 
 ## 当前配置状态
-- 双执行器：`codebuddy`（默认，腾讯官方通道）与 `opencode`（OpenCode 通道，用户自己的凭据）；`executor` 参数单次可选，或让我用 `workbuddy_set_models(executor)` 全局切换
-- 默认执行模型：`deepseek-v4.1-flash`；限流自动回退 `glm-5.3-flash` → `kimi-k3`（桥内自动处理，无需你关心；opencode 执行器有自己的独立回退链）
+- 双执行器：默认 `codebuddy`（腾讯官方通道）；另有 `opencode`（OpenCode 通道）。`executor` 参数单次可选，或让我说一声用 `workbuddy_set_models(executor)` 全局切换
+- **一般不用指定模型**：opencode 侧桥会先用免费模型自动判断任务类型再指派（编码→deepseek-v4.1-flash，杂活→hy4-flash，无脑活直接免费模型执行）；codebuddy 侧默认 deepseek-v4.1-flash。限流自动回退（桥内处理，无需你关心）
+- 只有当你想明确指定模型时才传 `model`：别名（ds/glm/kimi/claude/gpt/free 等）直接透传，桥负责按执行器归一化
 - 思考程度最高档、上下文 1M（CLI 全局设置）
-- 每次执行自动记录台账，需要时用 `workbuddy_read_ledger` 查询
-- 模型别名（ds/glm/kimi/claude/gpt 等）直接透传给 `model` 参数，桥负责按执行器归一化
+- 每次执行自动记录台账，需要时用 `workbuddy_read_ledger` 查询；返回值里的 `routed_by` 可查看模型分配依据
 
 ## 开始前先验证（重要）
 先对我说：列出你可用的 MCP 工具。
