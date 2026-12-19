@@ -1,4 +1,4 @@
-# WorkBuddy Bridge
+# CodeBuddy/OpenCode Go Bridge
 
 Antigravity（规划决策）→ MCP 桥 → 编码执行器 CLI（headless）的桥接服务器。支持双执行器：**WorkBuddy Code CLI**（腾讯官方模型通道）与 **OpenCode CLI**（用户自己的 Anthropic/OpenAI/Google 等凭据）。
 
