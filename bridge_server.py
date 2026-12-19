@@ -38,7 +38,7 @@ import sys
 import time
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.6.1"
+SERVER_VERSION = "2.6.2"
 CODEBUDDY_BIN = "codebuddy"
 OPENCODE_BIN = "opencode"
 OPENCODE_FALLBACK_BIN = os.path.expanduser("~/.opencode/bin/opencode")
@@ -368,6 +368,8 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
         proc = subprocess.Popen(
             cmd,
             cwd=repo_path,
+            stdin=subprocess.DEVNULL,  # never inherit the MCP stream: CLI CLIs
+            # (opencode run) may block on the inherited stdin waiting for EOF
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
