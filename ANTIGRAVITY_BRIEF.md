@@ -4,7 +4,7 @@
 本机有一条 Antigravity（你，规划端）→ MCP 桥 `workbuddy-bridge` → 编码执行器 CLI（headless）的委派链路。你负责规划/拆步/验收，实际写代码和评审由桥下发执行。
 
 ## 当前配置状态
-- 双执行器：默认 `codebuddy`（腾讯官方通道）；另有 `opencode`（OpenCode 通道）。`executor` 参数单次可选，或让我说一声用 `workbuddy_set_models(executor)` 全局切换
+- 双执行器：默认 `opencode`（OpenCode 通道）；另有 `codebuddy`（腾讯官方通道）。`executor` 参数单次可选，或让我说一声用 `workbuddy_set_models(executor)` 全局切换
 - **一般不用指定模型**：opencode 侧桥会先用免费模型自动判断任务类型再指派（编码→deepseek-v4.1-flash，杂活→hy4-flash，无脑活直接免费模型执行）；codebuddy 侧默认 deepseek-v4.1-flash。限流自动回退（桥内处理，无需你关心）
 - 只有当你想明确指定模型时才传 `model`：别名（ds/glm/kimi/claude/gpt/free 等）直接透传，桥负责按执行器归一化
 - 思考程度最高档、上下文 1M（CLI 全局设置）

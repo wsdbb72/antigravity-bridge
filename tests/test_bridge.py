@@ -2,7 +2,7 @@
 """Regression tests (mocked CLI): core v2.4 behaviour + opencode executor,
 slot routing, pre-classification and MCP-layer handling. Runs offline and
 never touches the real config / ledger / reports. Exit code 1 on failure."""
-import json, os, sys, types
+import json, os, sys, types, unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bridge_server as B
 
@@ -201,4 +201,12 @@ except ValueError:
 
 print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))
 for f in FAIL: print("  FAIL:", f)
-sys.exit(1 if FAIL else 0)
+
+
+class BridgeRegressionTests(unittest.TestCase):
+    def test_all_checks_pass(self):
+        self.assertEqual(FAIL, [], "failed checks: %r" % (FAIL,))
+
+
+if __name__ == "__main__":
+    sys.exit(1 if FAIL else 0)
