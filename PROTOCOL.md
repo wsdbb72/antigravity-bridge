@@ -1,4 +1,4 @@
-# WorkBuddy Bridge（CLI 模式，v2.9.2）
+# WorkBuddy Bridge（CLI 模式，v2.9.3）
 
 Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，双执行器可选）
 
@@ -9,9 +9,9 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 - 默认在 `repo_path` 下同步执行（codebuddy: `-p "<提示词>" -y --output-format json`；opencode: `run --auto --archived --format json`），CLI 完毕后结果随工具调用直接返回——无轮询、无信箱
 - `background` 为可选布尔参数（默认 `false`）：传 `true` 时不阻塞本次调用，立即返回 `{status:"queued", job_id}`，任务交给分离 worker 进程在后台执行（上限 `background_max_seconds`，默认 6 小时，跨桥/Antigravity 重启存活）；之后用 `workbuddy_poll_jobs` 查询、`workbuddy_cancel_job` 中止。适合预计超过 20-30 分钟的大规模枚举/搜索/构建等长任务
 - 运行中/已结束的后台任务如需追加新引导，用 `workbuddy_steer_job(job_id, instruction, timeout_seconds?, model?, background?)`：对 `queued`/`running` 任务先安全取消并取回已捕获的 `session_id`，对终态任务直接复用其 session，再以原任务的 `type`、`repo_path`、`executor` 和拼接后的新指令启动续跑任务（默认后台，返回新 `job_id`、`steered_from`、`resumed_session`；`background=false` 同步执行）
-- 运维排障用 `workbuddy_maintain(action)`：`diagnose`（版本、executor、CLI 二进制存在且可执行探测、近期限流、活跃/僵尸 job 计数、`jobs/` 与 `reports/` 文件数/字节数）、`reconcile_jobs`（回收超过 15 秒且 PID 已死/身份不匹配的 `queued`/`running` 僵尸任务为 `status="error"`、`error="worker_exited_unexpectedly"`）、`prune`（清理 7 天前终态 job，以及超过 14 天且超出最新 200 份的历史报告）、`clear_rate_limits`（清空限流记忆并返回清理条数）
+- 运维排障用 `workbuddy_maintain(action)`：`diagnose`（版本、executor、CLI 二进制存在且可执行探测、近期限流、活跃/僵尸 job 计数、`jobs/` 与 `reports/` 文件数/字节数）、`reconcile_jobs`（回收超过 15 秒且 PID 已死/身份不匹配的 `queued`/`running` 僵尸任务为 `status="error"`、`error="worker_exited_unexpectedly"`）、`prune`（清理 7 天前终态 job，以及超过 14 天且超出最新 200 份的历史报告）、`clear_rate_limits`（同步清空内存与 `rate_limits.json` 并返回清理条数）
 - 任务提示词按 type 模板生成（write_code → 实现+自验证；review_code → 分级评审报告；general → 自由执行）
-- `model` 为可选参数，按执行器各自的别名表解析，不传则用该执行器配置的默认模型；显式传入的模型不受限流记忆跳过
+- `model` 为可选参数，按执行器各自的别名表解析，不传则用该执行器配置的默认模型；codebuddy 显式传入的模型不受限流记忆跳过；opencode 开启 `opencode_prefer_free_when_available`（默认 `true`）时，即使显式传 `opencode-go/deepseek-v4.1-flash`，只要 free 未冷却也会先尝试 `opencode/deepseek-v4.1-flash-free`，free 429 时无缝回退 ds4.1 并保留 `resume_session`
 
 ## 依赖
 
@@ -32,7 +32,8 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 | 其他错误 | — | 不盲目重试，如实上报 |
 | 超时 | 时间预算耗尽（`status=="timeout"` 优先于错误文本） | 返回 timeout 并给出拆步建议；即使结果文本提到 429/SSL 也不误判为限流/网络 |
 
-- **限流记忆**：被限流的模型记 10 分钟；期间"默认模型"任务直接从回退链起步，省掉一次注定失败的尝试；显式指定 `model` 的任务不被跳过
+- **限流记忆（v2.9.3 跨进程共享）**：到期时刻原子写入同目录 `rate_limits.json`（已加入 `.gitignore`），MCP 主进程与所有 `background=true` 独立 worker 共享精准到期时刻，读取时自动清除过期条目，`workbuddy_maintain(action="clear_rate_limits")` 同步清空文件；无可用重置时间时回退 TTL（默认 10 分钟，模型被拒至少 60 分钟），解析相对冷却字段 `retryAfterMs`/`retry_after_ms`（毫秒）与 `retryAfter`/`retry_after`/`Retry-After`（秒）并限制在 5 秒~86400 秒
+- **opencode 自动切回高优先级模型**：候选链按 `opencode_default_model` → `opencode_fallback_models` 优先级排序（默认 free → ds4.1 → glm），跳过整条链中所有仍在冷却的模型，选中第一个未冷却者；全部冷却时选最早到期者诚实尝试；任何模型冷却到期后，下一次调用或重试循环下一轮都会立刻切回最高优先级，不黏在低优先级回退模型；`opencode_prefer_free_when_available` 默认 `true`，目标为 ds4.1 且 free 可用时自动优先 free 并把 ds4.1 放在回退链首位
 - 时间预算耗尽或 CLI 超时直接返回 timeout，不降级重跑；保留 `partial_output`、`session_id` 与 `resume_session` 供续用
 - 所有恢复尝试共享 `timeout_seconds` 总预算；返回值带 `attempts`（每次模型/状态/分类/耗时）与 `recovery` 汇总
 
@@ -69,6 +70,7 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
     "general": "opencode-go/hy4-flash",
     "free": "opencode/deepseek-v4.1-flash-free"
   },
+  "opencode_prefer_free_when_available": true,
   "network_retries": 2,
   "network_backoff_seconds": [3, 8],
   "overload_retry_delay_seconds": 5,
@@ -117,7 +119,7 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 | 默认模型 | `default_model` | `opencode_default_model` |
 | 回退链 | `fallback_models` | `opencode_fallback_models` |
 | 会话续用 | `-r <session_id>` | `--session <session_id>` |
-| 限流记忆 | `codebuddy:<model>` | `opencode:<model>`（互不干扰） |
+| 限流记忆 | `codebuddy:<model>` | `opencode:<model>`（互不干扰，同存共享 `rate_limits.json`） |
 
 opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时查询）；登录什么通道就有什么模型（当前 OpenCode 官方通道 = `opencode-go/*`，与 codebuddy 官方通道同名）。
 
@@ -170,3 +172,4 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.9.0：三项增强——① 规避 contributor 需训练授权模型（opencode 尾部/模糊匹配默认过滤含 `contributor` 的模型，显式指定才尊重）+ 故障分类新增 `model_rejected`（识别 `400 Account.TrainingNotAllowed`、`allow paid endpoints that train`、`trains on request data`、model not found/unavailable 等），记入限流记忆冷却至少 3600s 并立即切换回退链；② 任务进行中追加新引导——`_run_once` 支持 `on_progress` 实时从 JSON/JSONL 捕获 session id，后台 worker 实时持久化 `session_id` 并记录 `cli_pgid`，`cancel_job` 返回 `session_id`/`resume_session`，新增 `workbuddy_steer_job`；③ 新增 `workbuddy_maintain`（`diagnose` / `reconcile_jobs` / `prune` / `clear_rate_limits`）。离线回归补齐至 126 项断言
 - v2.9.1：进一步压缩回程上下文——新增可配置项 `brief_max_chars`（默认 400，合法范围 100~4000，`load_config` 越界/非法值自动归一化回落到 400），`make_brief` 默认上限由 800 降为 400 字（保留前 12 行与核心结论/改动文件/验证结果，超限附省略提示），review_code 与 `full_report_path` 完整报告落盘行为不变。离线回归补充至 132 项断言（默认 400 截断、配置覆盖、100/4000 边界与非法值回落）
 - v2.9.2：修复多对话/并行调用共享单 stdio 桥进程时的串行队头阻塞与 MCP 31m40s 超时问题——`main()` 将 `tools/call` 分发至独立工作线程并发执行，`_emit()` 加 stdout 写锁，`RATE_LIMIT_MEMORY`/`_OPENCODE_MODELS_CACHE` 加 `_STATE_LOCK`；新增 MCP `notifications/cancelled` 取消传播，客户端超时或取消时立即置位请求级取消事件并终止对应 CLI 子进程树，避免孤儿任务继续占用资源。离线回归补充至 134 项断言
+- v2.9.3：限流恢复后自动切回与跨进程记忆——① `parse_rate_limit_reset` 新增解析 OpenCode 429 相对冷却字段 `retryAfterMs`/`retry_after_ms`（毫秒）与 `retryAfter`/`retry_after`/`Retry-After`（秒），限制 5~86400 秒返回 `now+seconds` 墙钟到期时间戳；② 新增 `RATE_LIMITS_PATH`（默认 `rate_limits.json`，`clear_rate_limits` 同步清空），`_load_rate_limits`/`_save_rate_limits` 以 `_STATE_LOCK` + 临时文件原子替换共享到期时刻给 MCP 主进程与后台 worker，读取自动清除过期条目；③ `run_task`（opencode）按 `opencode_default_model`→`opencode_fallback_models` 构造候选链并跳过所有仍在冷却的模型，全部冷却时选最早到期者，冷却到期后下次调用/重试下一轮立刻切回最高优先级；新增 `opencode_prefer_free_when_available`（默认 `True`），目标为 ds4.1 且 free 可用时自动优先 free 并将 ds4.1 置于回退链首位，free 再次 429 无缝回退并保留 `resume_session`。离线回归补充至 148 项断言

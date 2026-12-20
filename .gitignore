@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 .DS_Store
 jobs/
+rate_limits.json
+rate_limits.json.tmp.*

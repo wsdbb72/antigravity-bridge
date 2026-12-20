@@ -19,6 +19,11 @@ B.LEDGER_PATH = os.path.join(_TMP, "LEDGER.md")
 B.REPORTS_DIR = os.path.join(_TMP, "reports")
 os.makedirs(B.REPORTS_DIR, exist_ok=True)
 B.JOBS_DIR = os.path.join(_TMP, "jobs")
+B.RATE_LIMITS_PATH = os.path.join(_TMP, "rate_limits.json")
+try:
+    os.remove(B.RATE_LIMITS_PATH)
+except FileNotFoundError:
+    pass
 
 PASS, FAIL = [], []
 def check(name, cond, extra=""):
@@ -706,7 +711,7 @@ B.RATE_LIMIT_MEMORY["opencode:diag-model"] = time.time() + 300
 _diag = B.handle_call("workbuddy_maintain", {"action": "diagnose"})
 _diag_cli = _diag.get("cli_binaries") or {}
 check("maintain diagnose version/executor",
-      _diag.get("version") == "2.9.2" and _diag.get("executor") in ("codebuddy", "opencode"),
+      _diag.get("version") == "2.9.3" and _diag.get("executor") in ("codebuddy", "opencode"),
       _diag)
 check("maintain diagnose CLI probe status",
       isinstance(_diag_cli.get("codebuddy"), dict)
@@ -906,6 +911,122 @@ try:
 finally:
     B.handle_call = _orig_handle_call
     sys.stdin, sys.stdout = _orig_stdin, _orig_stdout
+
+# --- 22. v2.9.3: relative 429 cooldown, shared rate_limits.json, auto switch-back ---
+check("DEFAULT_CONFIG opencode_prefer_free_when_available defaults True",
+      B.DEFAULT_CONFIG.get("opencode_prefer_free_when_available") is True,
+      B.DEFAULT_CONFIG.get("opencode_prefer_free_when_available"))
+
+_t_rel = time.time()
+_p_ms = B.parse_rate_limit_reset('{"error":"rate limited","retryAfterMs":30500}')
+check("reset parse retryAfterMs -> now+30.5s",
+      _p_ms is not None and abs(_p_ms - (_t_rel + 30.5)) < 3,
+      (None if _p_ms is None else _p_ms - _t_rel))
+_t_rel = time.time()
+_p_after = B.parse_rate_limit_reset('{"retry_after": 73}')
+check("reset parse retry_after seconds -> now+73s",
+      _p_after is not None and abs(_p_after - (_t_rel + 73)) < 3,
+      (None if _p_after is None else _p_after - _t_rel))
+_t_rel = time.time()
+_p_hdr = B.parse_rate_limit_reset("HTTP 429\r\nRetry-After: 30\r\n")
+check("reset parse Retry-After header seconds",
+      _p_hdr is not None and abs(_p_hdr - (_t_rel + 30)) < 3,
+      (None if _p_hdr is None else _p_hdr - _t_rel))
+_t_rel = time.time()
+_p_clamp = B.parse_rate_limit_reset('{"retryAfterMs": 1000}')
+check("reset parse relative cooldown clamps to >=5s",
+      _p_clamp is not None and abs(_p_clamp - (_t_rel + 5)) < 3,
+      (None if _p_clamp is None else _p_clamp - _t_rel))
+
+# multi-level cooldown skip: free+ds4.1 cooling -> glm; expiries switch back immediately
+_prev_run_once_v293 = B._run_once
+B.RATE_LIMIT_MEMORY.clear()
+_models_seen = []
+def fake_switch_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _models_seen.append(model)
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1, "session_id": "s_sw"}
+B._run_once = fake_switch_once
+_FREE = B.OPENCODE_FREE_MODEL
+_DS = B.OPENCODE_DS41_MODEL
+_GLM = "opencode-go/glm-5.3-flash"
+_now = time.time()
+B._remember_rate_limit("opencode:" + _FREE, {"result": "rate limit exceeded"}, 600)
+B._remember_rate_limit("opencode:" + _DS, {"result": "rate limit exceeded"}, 600)
+_models_seen.clear()
+B.run_task("p", "/tmp", 100, model=_FREE, fallback_chain=[_DS, _GLM],
+           executor="opencode", explicit_model=False)
+check("multi-level cooldown free+ds -> temporary glm",
+      _models_seen == [_GLM], _models_seen)
+
+B.RATE_LIMIT_MEMORY["opencode:" + _DS] = time.time() - 1  # ds4.1 cooldown expired
+_models_seen.clear()
+B.run_task("p", "/tmp", 100, model=_FREE, fallback_chain=[_DS, _GLM],
+           executor="opencode", explicit_model=False)
+check("ds4.1 cooldown expiry switches back to ds4.1 immediately",
+      _models_seen == [_DS], _models_seen)
+
+B.RATE_LIMIT_MEMORY["opencode:" + _FREE] = time.time() - 1  # free cooldown expired
+_models_seen.clear()
+B.run_task("p", "/tmp", 100, model=_FREE, fallback_chain=[_DS, _GLM],
+           executor="opencode", explicit_model=False)
+check("free cooldown expiry switches back to free immediately",
+      _models_seen == [_FREE], _models_seen)
+B.RATE_LIMIT_MEMORY.clear()
+
+# explicit ds4.1 with free available -> free first; free 429 -> seamless ds4.1, keep resume_session
+_explicit_seq = []
+def fake_prefer_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _explicit_seq.append((model, resume))
+    if model == _FREE:
+        return {"status": "error",
+                "result": "429 rate limit exceeded retryAfter: 30",
+                "duration_seconds": 1}
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1,
+            "session_id": "ses_ds_ok"}
+B._run_once = fake_prefer_once
+_t_pref = time.time()
+_r_pref = B.run_task("p", "/tmp", 100, model=_DS, fallback_chain=[_GLM],
+                     resume="ses_keep", executor="opencode", explicit_model=True)
+check("explicit ds4.1 prefers recovered/available free first",
+      len(_explicit_seq) == 2 and _explicit_seq[0] == (_FREE, "ses_keep")
+      and _explicit_seq[1] == (_DS, "ses_keep"),
+      _explicit_seq)
+check("free 429 falls back to ds4.1 seamlessly without losing resume_session",
+      _r_pref.get("status") == "done" and _r_pref.get("model") == _DS
+      and _r_pref.get("resumed_session") is True,
+      _r_pref)
+check("free 429 retryAfter remembered ~30s in rate-limit memory",
+      abs((B.RATE_LIMIT_MEMORY.get("opencode:" + _FREE, 0)) - (_t_pref + 30)) < 5,
+      B.RATE_LIMIT_MEMORY)
+B._run_once = _prev_run_once_v293
+B.RATE_LIMIT_MEMORY.clear()
+
+# rate_limits.json cross-process persistence + expired cleanup + clear_rate_limits sync
+_persist_path = os.path.join(_TMP, "rate_limits.json")
+_future_exp = time.time() + 600
+with open(_persist_path, "w", encoding="utf-8") as _rf:
+    json.dump({"opencode:" + _FREE: _future_exp,
+               "opencode:expired-model": time.time() - 10}, _rf)
+dict.clear(B.RATE_LIMIT_MEMORY)  # simulate a fresh worker process memory
+B._load_rate_limits()
+with open(_persist_path, "r", encoding="utf-8") as _rf:
+    _persist_data = json.load(_rf)
+check("rate_limits.json shared across processes (load restores unexpired entries)",
+      abs(B.RATE_LIMIT_MEMORY.get("opencode:" + _FREE, 0) - _future_exp) < 1
+      and "opencode:expired-model" not in B.RATE_LIMIT_MEMORY,
+      (dict(B.RATE_LIMIT_MEMORY), _persist_data))
+check("expired entries auto-removed from rate_limits.json on read",
+      "opencode:expired-model" not in _persist_data
+      and abs(_persist_data.get("opencode:" + _FREE, 0) - _future_exp) < 1,
+      _persist_data)
+B.RATE_LIMIT_MEMORY["codebuddy:clear-file"] = time.time() + 300
+_clr_file = B.handle_call("workbuddy_maintain", {"action": "clear_rate_limits"})
+with open(_persist_path, "r", encoding="utf-8") as _rf:
+    _clear_data = json.load(_rf)
+check("clear_rate_limits clears memory and rate_limits.json together",
+      _clr_file.get("count") == 2 and B.RATE_LIMIT_MEMORY == {}
+      and _clear_data == {}, (_clr_file, _clear_data))
+B.RATE_LIMIT_MEMORY.clear()
 
 print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))
 for f in FAIL: print("  FAIL:", f)

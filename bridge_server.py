@@ -44,7 +44,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.9.2"
+SERVER_VERSION = "2.9.3"
 CODEBUDDY_BIN = "codebuddy"
 # GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
 # be absent from PATH: fall back to the well-known install locations.
@@ -58,6 +58,7 @@ BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BRIDGE_DIR, "config.json")
 LEDGER_PATH = os.path.join(BRIDGE_DIR, "LEDGER.md")
 JOBS_DIR = os.path.join(BRIDGE_DIR, "jobs")
+RATE_LIMITS_PATH = os.path.join(BRIDGE_DIR, "rate_limits.json")
 
 DEFAULT_CONFIG = {
     "executor": "codebuddy",  # which CLI runs the task: codebuddy | opencode
@@ -73,6 +74,9 @@ DEFAULT_CONFIG = {
     # miscategorized task from the planner); disable to route by declared type
     "opencode_auto_classify": True,
     "opencode_classify_timeout_seconds": 60,
+    # when free is available, prefer it over paid ds4.1 even if ds4.1 was
+    # requested/routed explicitly (falls back to ds4.1 immediately on 429)
+    "opencode_prefer_free_when_available": True,
     "network_retries": 2,
     "network_backoff_seconds": [3, 8],
     "overload_retry_delay_seconds": 5,
@@ -103,7 +107,6 @@ NETWORK_SIGNS = ("connection refused", "connection reset", "connection closed",
                  "网络连接", "网络错误", "网络异常", "检查网络", "连接失败",
                  "连接超时", "断网")
 
-RATE_LIMIT_MEMORY = {}  # model_id -> Unix epoch seconds when the rate limit expires
 _STATE_LOCK = threading.RLock()
 
 # e.g. "将在 2026-12-20 20:29:25 UTC+8 重置"; supports UTC / UTC+08 / UTC-5 /
@@ -113,15 +116,31 @@ _RATE_LIMIT_RESET_RE = re.compile(
     r"(?:\.\d+)?\s*"
     r"(?:(?:UTC|GMT)(?:\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?|([+-])(\d{2}):?(\d{2})|Z)"
 )
+# OpenCode 429 payload relative cooldown fields:
+#   "retryAfterMs": 30500 / retry_after_ms: 30500  (milliseconds)
+#   "retryAfter": 30 / retry_after: 30 / Retry-After: 30 (seconds)
+_RETRY_AFTER_MS_RE = re.compile(
+    r"""(?i)(?:"retry[-_]?after[-_]?ms"|'retry[-_]?after[-_]?ms'"""
+    r"""|\bretry[-_]?after[-_]?ms\b)\s*[:=]\s*["']?(\d+(?:\.\d+)?)"""
+)
+_RETRY_AFTER_RE = re.compile(
+    r"""(?i)(?:"retry[-_]?after"|'retry[-_]?after'"""
+    r"""|\bretry[-_]?after\b)\s*[:=]\s*["']?(\d+(?:\.\d+)?)"""
+)
+_RETRY_AFTER_MIN_SECONDS = 5.0
+_RETRY_AFTER_MAX_SECONDS = 86400.0
 
 
 def parse_rate_limit_reset(text):
     """Extract the 429 reset time from CLI error text and return Unix epoch
-    seconds (float), or None when absent/unparseable. The returned timestamp
+    seconds (float), or None when absent/unparseable. Supports absolute reset
+    timestamps and relative cooldown fields (retryAfterMs / retryAfter /
+    retry_after / Retry-After) clamped to 5s..86400s. The returned timestamp
     may already be in the past; callers decide the fallback policy."""
     if not text:
         return None
-    for m in _RATE_LIMIT_RESET_RE.finditer(str(text)):
+    raw = str(text)
+    for m in _RATE_LIMIT_RESET_RE.finditer(raw):
         year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
         sign = m.group(7) or m.group(10)
         off_h = m.group(8) or m.group(11) or 0
@@ -135,7 +154,139 @@ def parse_rate_limit_reset(text):
             return datetime(year, month, day, hour, minute, second, tzinfo=tz).timestamp()
         except ValueError:
             continue
+    m = _RETRY_AFTER_MS_RE.search(raw)
+    if m:
+        try:
+            seconds = float(m.group(1)) / 1000.0
+        except (TypeError, ValueError):
+            seconds = None
+        if seconds is not None:
+            seconds = max(_RETRY_AFTER_MIN_SECONDS,
+                          min(_RETRY_AFTER_MAX_SECONDS, seconds))
+            return time.time() + seconds
+    m = _RETRY_AFTER_RE.search(raw)
+    if m:
+        try:
+            seconds = float(m.group(1))
+        except (TypeError, ValueError):
+            seconds = None
+        if seconds is not None:
+            seconds = max(_RETRY_AFTER_MIN_SECONDS,
+                          min(_RETRY_AFTER_MAX_SECONDS, seconds))
+            return time.time() + seconds
     return None
+
+
+def _load_rate_limits(now=None):
+    """Reload shared rate-limit expiry memory from RATE_LIMITS_PATH (best
+    effort). Expired entries are dropped on read; the in-memory dict mirrors
+    the file so MCP main and detached background workers share exact deadlines."""
+    now = time.time() if now is None else now
+    with _STATE_LOCK:
+        raw = None
+        try:
+            with open(RATE_LIMITS_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            raw = None
+        except Exception:
+            raw = None
+        if isinstance(raw, dict):
+            cleaned = {}
+            changed = False
+            for k, v in raw.items():
+                try:
+                    exp = float(v)
+                except (TypeError, ValueError):
+                    changed = True
+                    continue
+                if not isinstance(k, str) or exp <= now:
+                    changed = True
+                    continue
+                cleaned[k] = exp
+            if len(cleaned) != len(raw):
+                changed = True
+            dict.clear(RATE_LIMIT_MEMORY)
+            dict.update(RATE_LIMIT_MEMORY, cleaned)
+            if changed:
+                _save_rate_limits(cleaned)
+        else:
+            for m in [m for m, exp in list(RATE_LIMIT_MEMORY.items())
+                      if not isinstance(exp, (int, float)) or exp <= now]:
+                dict.pop(RATE_LIMIT_MEMORY, m, None)
+        return dict(RATE_LIMIT_MEMORY)
+
+
+def _save_rate_limits(entries=None):
+    """Atomically persist rate-limit expiries (temp file + os.replace) under
+    _STATE_LOCK. Best effort: IO errors never break the task."""
+    tmp = None
+    try:
+        with _STATE_LOCK:
+            data = dict(RATE_LIMIT_MEMORY if entries is None else entries)
+            payload = {}
+            for k, v in data.items():
+                try:
+                    payload[str(k)] = float(v)
+                except (TypeError, ValueError):
+                    continue
+            path = RATE_LIMITS_PATH
+            parent = os.path.dirname(path) or "."
+            os.makedirs(parent, exist_ok=True)
+            tmp = "%s.tmp.%d.%d.%d" % (
+                path, os.getpid(), threading.get_ident(), time.time_ns())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, path)
+            tmp = None
+    except Exception:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+class _RateLimitMemory(dict):
+    """In-memory expiry map (model key -> Unix epoch). Direct mutations by
+    tests/callers persist to the shared file so memory and file stay in sync."""
+
+    def _persist(self):
+        _save_rate_limits(self)
+
+    def clear(self):
+        with _STATE_LOCK:
+            dict.clear(self)
+            self._persist()
+
+    def __setitem__(self, key, value):
+        with _STATE_LOCK:
+            dict.__setitem__(self, key, value)
+            self._persist()
+
+    def __delitem__(self, key):
+        with _STATE_LOCK:
+            dict.__delitem__(self, key)
+            self._persist()
+
+    def pop(self, key, *default):
+        with _STATE_LOCK:
+            result = dict.pop(self, key, *default)
+            self._persist()
+            return result
+
+    def update(self, *args, **kwargs):
+        with _STATE_LOCK:
+            dict.update(self, *args, **kwargs)
+            self._persist()
+
+
+RATE_LIMIT_MEMORY = _RateLimitMemory()  # model_id -> Unix epoch seconds when the rate limit expires
 
 
 def _remember_rate_limit(rl_key, result, ttl_seconds):
@@ -1011,6 +1162,10 @@ def classify_slot(instruction, declared_type, timeout, repo_path):
     return None
 
 
+OPENCODE_FREE_MODEL = "opencode/deepseek-v4.1-flash-free"
+OPENCODE_DS41_MODEL = "opencode-go/deepseek-v4.1-flash"
+
+
 def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
              resume=None, executor="codebuddy", explicit_model=False,
              on_progress=None):
@@ -1023,29 +1178,77 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
     `resume` continues a previous CLI session (saves the executor from
     re-understanding the project); it is dropped after the first failed
     attempt in case the session no longer exists.
-    Models rate-limited recently are remembered so the auto-default can skip
-    them on the next task. Rate-limit memory and fallback chains are
-    per-executor (codebuddy and opencode model namespaces don't overlap)."""
+    Models rate-limited recently are remembered (shared via rate_limits.json
+    across processes) so the auto-default can skip them on the next task.
+    For opencode every cooled model in the priority chain is skipped; once a
+    higher-priority model's cooldown expires the very next call (and retry
+    loop iteration) switches back to it. With prefer_free enabled, targeting
+    ds4.1 while free is available runs free first with ds4.1 as fallback."""
     cfg = load_config()
     if not model:
         model = cfg.get("opencode_default_model" if executor == "opencode" else "default_model")
     skipped_primary = None
     ttl = float(cfg.get("rate_limit_memory_minutes", 10)) * 60
+    _load_rate_limits()
     now = time.time()
-    rl_key = "%s:%s" % (executor, model) if model else None
-    # prune expired rate-limit memory entries
-    with _STATE_LOCK:
-        for m in [m for m, exp in list(RATE_LIMIT_MEMORY.items()) if exp <= now]:
-            RATE_LIMIT_MEMORY.pop(m, None)
-        rl_hit = bool(rl_key and rl_key in RATE_LIMIT_MEMORY and not explicit_model)
-    if rl_hit:
-        chain_all = fallback_chain if fallback_chain is not None else cfg.get(
-            "opencode_fallback_models" if executor == "opencode" else "fallback_models", [])
-        if chain_all:  # empty chain -> keep the default, let it fail honestly
-            skipped_primary = model
-            model = chain_all[0]
-            rl_key = "%s:%s" % (executor, model)
-            fallback_chain = chain_all[1:]
+    full_chain = fallback_chain if fallback_chain is not None else cfg.get(
+        "opencode_fallback_models" if executor == "opencode" else "fallback_models", [])
+    full_chain = list(full_chain or [])
+
+    def _rl_key(m):
+        return "%s:%s" % (executor, m) if m else None
+
+    def _is_cooling(m, at):
+        k = _rl_key(m)
+        if not k:
+            return False
+        with _STATE_LOCK:
+            exp = RATE_LIMIT_MEMORY.get(k)
+        return bool(exp is not None and exp > at)
+
+    def _first_available(models, at):
+        for m in models:
+            if m and not _is_cooling(m, at):
+                return m
+        return None
+
+    def _earliest_expiry(models):
+        with _STATE_LOCK:
+            return min(models, key=lambda m: RATE_LIMIT_MEMORY.get(
+                _rl_key(m), float("inf")))
+
+    priority_order = None
+    if executor == "opencode":
+        base = []
+        for m in [model] + full_chain:
+            if m and m not in base:
+                base.append(m)
+        prefer_free = bool(cfg.get("opencode_prefer_free_when_available", True))
+        if (prefer_free and OPENCODE_DS41_MODEL in base
+                and OPENCODE_FREE_MODEL not in base):
+            base.insert(base.index(OPENCODE_DS41_MODEL), OPENCODE_FREE_MODEL)
+        priority_order = base
+        if model:
+            initial = model
+            chosen = _first_available(priority_order, now)
+            if chosen is None and priority_order:
+                chosen = _earliest_expiry(priority_order)
+            if chosen:
+                if chosen != initial and _is_cooling(initial, now):
+                    skipped_primary = initial
+                model = chosen
+        rl_key = _rl_key(model)
+        chain = [m for m in priority_order if m != model]
+    else:
+        rl_key = _rl_key(model)
+        rl_hit = bool(rl_key and _is_cooling(model, now) and not explicit_model)
+        if rl_hit:
+            if full_chain:  # empty chain -> keep the default, let it fail honestly
+                skipped_primary = model
+                model = full_chain[0]
+                rl_key = _rl_key(model)
+                full_chain = full_chain[1:]
+        chain = [m for m in full_chain if m != model]
 
     deadline = time.time() + timeout
     attempts = []
@@ -1054,12 +1257,57 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
     backoffs = cfg.get("network_backoff_seconds", [3, 8])
     overload_delay = float(cfg.get("overload_retry_delay_seconds", 5))
     overload_retried = False
-    full_chain = fallback_chain if fallback_chain is not None else cfg.get(
-        "opencode_fallback_models" if executor == "opencode" else "fallback_models", [])
-    chain = [m for m in full_chain if m != model]
     resume_active = resume
     last_session_id = None
     result = None
+
+    def _pick_fallback():
+        nonlocal chain
+        if not chain:
+            return None
+        if executor == "opencode":
+            at = time.time()
+            chosen = _first_available(chain, at)
+            if chosen is None:
+                chosen = _earliest_expiry(chain)
+            chain = [c for c in chain if c != chosen]
+            return chosen
+        return chain.pop(0)
+
+    def _switch_fallback():
+        nonlocal model, rl_key
+        nxt = _pick_fallback()
+        if not nxt:
+            return False
+        model = nxt
+        rl_key = _rl_key(model)
+        return True
+
+    def _refresh_opencode_model():
+        """Before a retry iteration, switch back to a higher-priority opencode
+        model whose cooldown just expired (free/ds4.1 recovery)."""
+        nonlocal model, rl_key, chain
+        if executor != "opencode" or not priority_order or not attempts:
+            return
+        if model not in priority_order:
+            return
+        idx = priority_order.index(model)
+        at = time.time()
+        recovered = None
+        for higher in priority_order[:idx]:
+            if not _is_cooling(higher, at):
+                recovered = higher
+                break
+        if not recovered:
+            return
+        old = model
+        if old and old not in chain:
+            chain.append(old)
+            order_idx = {m: i for i, m in enumerate(priority_order)}
+            chain.sort(key=lambda m: order_idx.get(m, len(order_idx)))
+        model = recovered
+        rl_key = _rl_key(model)
+        chain = [m for m in chain if m != model]
 
     while True:
         if _is_request_cancelled():
@@ -1083,6 +1331,7 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
                 result["session_id"] = last_session_id
             break
 
+        _refresh_opencode_model()
         if on_progress is not None:
             try:
                 result = _run_once(prompt, repo_path, remaining, model,
@@ -1111,17 +1360,19 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
         })
         if kind == "model_rejected":
             _remember_rate_limit(rl_key, result, max(ttl, 3600))
-            if chain:
-                model = chain.pop(0)
-                rl_key = "%s:%s" % (executor, model)
+            if _switch_fallback():
                 continue
             break
         if kind is not None and resume_active and kind not in ("auth", "timeout"):
+            if kind in ("rate_limit_hard", "rate_limit_soft"):
+                _remember_rate_limit(rl_key, result, ttl)
+            if kind == "rate_limit_hard" and _switch_fallback():
+                # rate limiting is not a stale-session symptom: keep the
+                # resume session when falling back to another model
+                continue
             # The resumed session is stale/gone (or failed for a transient
             # reason): drop it and retry once as a fresh session.
             resume_active = None
-            if kind in ("rate_limit_hard", "rate_limit_soft"):
-                _remember_rate_limit(rl_key, result, ttl)
             continue
 
         if kind is None:
@@ -1135,9 +1386,7 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
         if kind in ("rate_limit_hard", "rate_limit_soft"):
             _remember_rate_limit(rl_key, result, ttl)
         if kind == "rate_limit_hard":
-            if chain:
-                model = chain.pop(0)
-                rl_key = "%s:%s" % (executor, model)
+            if _switch_fallback():
                 continue
             break
         if kind == "rate_limit_soft":
@@ -1145,9 +1394,7 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
                 overload_retried = True
                 time.sleep(min(overload_delay, max(remaining - 20, 0)))
                 continue
-            if chain:
-                model = chain.pop(0)
-                rl_key = "%s:%s" % (executor, model)
+            if _switch_fallback():
                 continue
             break
         if kind == "network":
@@ -1159,9 +1406,7 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
                 continue
             # retries exhausted: a different model hits a different backend,
             # so keep walking the fallback chain before giving up
-            if chain:
-                model = chain.pop(0)
-                rl_key = "%s:%s" % (executor, model)
+            if _switch_fallback():
                 continue
             break
         break  # other / hung
@@ -1574,13 +1819,17 @@ def tool_set_models(args):
 
 def tool_get_models():
     cfg = load_config()
+    _load_rate_limits()
     now = time.time()
     limited = []
     with _STATE_LOCK:
+        expired = [m for m, exp in list(RATE_LIMIT_MEMORY.items()) if exp <= now]
+        for m in expired:
+            dict.pop(RATE_LIMIT_MEMORY, m, None)
+        if expired:
+            _save_rate_limits()
         for m, exp in list(RATE_LIMIT_MEMORY.items()):
-            if exp <= now:
-                RATE_LIMIT_MEMORY.pop(m, None)
-            else:
+            if exp > now:
                 limited.append({
                     "model": m,
                     "remaining_minutes": round(max(exp - now, 0) / 60.0, 1),
@@ -2319,9 +2568,11 @@ def tool_maintain(args):
             "reports_kept": reports_kept,
         }
 
+    _load_rate_limits()
     with _STATE_LOCK:
         count = len(RATE_LIMIT_MEMORY)
-        RATE_LIMIT_MEMORY.clear()
+        dict.clear(RATE_LIMIT_MEMORY)
+        _save_rate_limits({})
     return {"action": "clear_rate_limits", "cleared": count, "count": count}
 
 
