@@ -1,4 +1,4 @@
-# WorkBuddy Bridge（CLI 模式，v2.8.2）
+# WorkBuddy Bridge（CLI 模式，v2.9.0）
 
 Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，双执行器可选）
 
@@ -8,6 +8,8 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 - `executor` 选执行器：`codebuddy`（WorkBuddy Code CLI，腾讯官方模型通道）或 `opencode`（OpenCode CLI，用户自己的 Anthropic/OpenAI/Google 等凭据）；不传则用配置的默认执行器
 - 默认在 `repo_path` 下同步执行（codebuddy: `-p "<提示词>" -y --output-format json`；opencode: `run --auto --archived --format json`），CLI 完毕后结果随工具调用直接返回——无轮询、无信箱
 - `background` 为可选布尔参数（默认 `false`）：传 `true` 时不阻塞本次调用，立即返回 `{status:"queued", job_id}`，任务交给分离 worker 进程在后台执行（上限 `background_max_seconds`，默认 6 小时，跨桥/Antigravity 重启存活）；之后用 `workbuddy_poll_jobs` 查询、`workbuddy_cancel_job` 中止。适合预计超过 20-30 分钟的大规模枚举/搜索/构建等长任务
+- 运行中/已结束的后台任务如需追加新引导，用 `workbuddy_steer_job(job_id, instruction, timeout_seconds?, model?, background?)`：对 `queued`/`running` 任务先安全取消并取回已捕获的 `session_id`，对终态任务直接复用其 session，再以原任务的 `type`、`repo_path`、`executor` 和拼接后的新指令启动续跑任务（默认后台，返回新 `job_id`、`steered_from`、`resumed_session`；`background=false` 同步执行）
+- 运维排障用 `workbuddy_maintain(action)`：`diagnose`（版本、executor、CLI 二进制存在且可执行探测、近期限流、活跃/僵尸 job 计数、`jobs/` 与 `reports/` 文件数/字节数）、`reconcile_jobs`（回收超过 15 秒且 PID 已死/身份不匹配的 `queued`/`running` 僵尸任务为 `status="error"`、`error="worker_exited_unexpectedly"`）、`prune`（清理 7 天前终态 job，以及超过 14 天且超出最新 200 份的历史报告）、`clear_rate_limits`（清空限流记忆并返回清理条数）
 - 任务提示词按 type 模板生成（write_code → 实现+自验证；review_code → 分级评审报告；general → 自由执行）
 - `model` 为可选参数，按执行器各自的别名表解析，不传则用该执行器配置的默认模型；显式传入的模型不受限流记忆跳过
 
@@ -22,6 +24,7 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 
 | 故障类型 | 识别特征 | 恢复策略 |
 |---|---|---|
+| 模型被拒/不可用 | 400 `Account.TrainingNotAllowed`、`allow paid endpoints that train`、`trains on request data`、model not found/unavailable 等 | 记入限流记忆（冷却至少 3600 秒），立即沿**回退链**换下一个模型重试；缺省解析 opencode 模型时过滤 `contributor` 模型（显式传入才使用） |
 | 硬限流（额度/频率） | 429 / 限流 / quota / 使用量已超出（含 exit 0 的错误文本） | 沿**回退链**逐个换模型立即重试 |
 | 软过载（瞬时） | overloaded / busy / 过载 / 繁忙 | 同模型延迟 5s 重试一次，仍失败再沿链换 |
 | 本机网络抖动 | connection refused/reset、DNS、fetch failed、ETIMEDOUT 等 | **同模型**退避重试（3s/8s）；重试预算耗尽后**继续沿链换模型**（不同模型不同后端） |
@@ -138,7 +141,9 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - 同步调用默认 600s、最长 1800s；超时会返回提示而非挂死，建议拆小任务或调大 timeout
 - **后台任务（v2.8）**：`background: true` 时桥立即返回 `{status:"queued", job_id}`，任务在分离 worker 进程执行（独立会话组、DEVNULL stdin），上限 `background_max_seconds`（默认 21600 = 6 小时），**跨 Antigravity/桥重启存活**。适用：RAID/机械盘服务器的大规模文件枚举、海量小文件搜索、超长构建等
 - **`workbuddy_poll_jobs(job_id?, last_n?)`**：传 `job_id` 返回该任务完整状态与结果（含 `result`、`full_report_path`、`resume_session`、`routed_by`、`model`）；省略 `job_id` 返回最近任务列表，`last_n` 默认 5 并限制在 1..20，列表项只含摘要（`result_summary` 等）不返回完整结果。每次列表轮询会清理 7 天前的终态 job 文件，仍在 `queued`/`running` 的任务不会被删
-- **`workbuddy_cancel_job(job_id)`**：把 `queued`/`running` 任务置为 `cancelled` 并终止 worker 及其 CLI 进程组；已终态任务直接返回原状态。终态受保护，后到的 `done`/错误回执不会覆盖 `cancelled`
+- **`workbuddy_cancel_job(job_id)`**：把 `queued`/`running` 任务置为 `cancelled` 并终止 worker 及其 CLI 进程组；已终态任务直接返回原状态。终态受保护，后到的 `done`/错误回执不会覆盖 `cancelled`。返回值附带该 job 已捕获的 `session_id` / `resume_session`，便于用 `workbuddy_steer_job` 衔接续跑
+- **`workbuddy_steer_job(job_id, instruction, timeout_seconds?, model?, background?)`**：任务进行中用户追加新引导——取消旧任务（或复用已终态任务的 session）→ 以原 `type`/`repo_path`/`executor` 和拼接说明后的新指令启动新任务；后台模式返回新 `job_id` + `steered_from` + `resumed_session`
+- **`workbuddy_maintain(action)`**：`diagnose` / `reconcile_jobs` / `prune` / `clear_rate_limits` 运维排障工具，详见上文工作方式
 - 大规模枚举类任务的提示词模板会指引执行器「写脚本落盘结果再读摘要」，避免在会话里逐个处理文件烧上下文
 - `-y` 跳过常规权限确认（无头模式必需）；高危操作仍会拦截
 - 仅在可信本机环境使用；instruction 来自 Antigravity 模型，注意不要把敏感凭据目录作为 repo_path
@@ -161,3 +166,4 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.8.0：**后台任务模式**——`run_task(background=true)` 立即返回 `job_id`，任务由分离 worker 进程（`--run-job`）执行，上限 `background_max_seconds`（默认 6h），跨桥/Antigravity 重启存活；新工具 `workbuddy_poll_jobs`（查询进度/结果）与 `workbuddy_cancel_job`（杀进程组中止）；执行管线抽取为 `execute_task` 供同步/后台共用（路由/恢复/台账/报告行为一致）；提示词模板增加大规模枚举「脚本落盘」指引。真实 E2E：spawn 0s 返回 → worker 跑完 30s 任务落产物 → poll 全程可见 → cancel 杀进程组；78 项回归全过
 - v2.8.1：全量审阅修复——① 超时任务的 `partial_output` 加 4000 字符上限（此前无上限，多话的 CLI 超时前可输出几十万字符直接灌进规划端上下文）；② `poll_jobs` 列表模式改为纯摘要（此前对已完成任务返回完整结果，5 条 ≈ 20k 字符/次），完整结果仅在指定 job_id 时返回；③ 超时提示文案不再硬编码 "(max 1800)"（对后台任务不适用），改为同时提示同步上限与后台模式；④ background spawn 预校验 executor（错值 fail fast，不再等到 worker 启动才报错）；⑤ poll 时自动清理 7 天前的已完结 job 文件。83 项回归全过
 - v2.8.2：回归测试补齐与安全加固——① `_classify` 对 `status=="timeout"` 始终优先返回 `timeout`（结果文本含 429/SSL 也不误判回退或写限流记忆）；② `run_task` 带 `resume_session` 超时直接保留 `partial_output`/`session_id`，不降级重跑；③ 显式 `model`（`explicit_model=True`）不被限流记忆静默跳过；④ `make_brief` 对超长单行也截断到 800 字以内并附省略提示；⑤ job_id 路径穿越拒绝（`_validate_job_id`/`_job_path` 抛 `ValueError`），job 状态更新加锁且终态不可被后到写入覆盖；⑥ `poll_jobs` 的 `last_n` 限制 1..20，清理旧 job 只删终态、保留 running；⑦ `set_models` 拒绝非列表 `fallback_models` 与 opencode `default_model="auto"`；⑧ MCP 入口非法 JSON 返回 `-32700`、非 dict JSON 返回 `-32600` 不崩溃。文档同步当前槽位/后台与报告命名
+- v2.9.0：三项增强——① 规避 contributor 需训练授权模型（opencode 尾部/模糊匹配默认过滤含 `contributor` 的模型，显式指定才尊重）+ 故障分类新增 `model_rejected`（识别 `400 Account.TrainingNotAllowed`、`allow paid endpoints that train`、`trains on request data`、model not found/unavailable 等），记入限流记忆冷却至少 3600s 并立即切换回退链；② 任务进行中追加新引导——`_run_once` 支持 `on_progress` 实时从 JSON/JSONL 捕获 session id，后台 worker 实时持久化 `session_id` 并记录 `cli_pgid`，`cancel_job` 返回 `session_id`/`resume_session`，新增 `workbuddy_steer_job`；③ 新增 `workbuddy_maintain`（`diagnose` / `reconcile_jobs` / `prune` / `clear_rate_limits`）。离线回归补齐至 126 项断言

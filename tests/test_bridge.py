@@ -543,6 +543,218 @@ check("mcp non-dict json -> -32600 without crash",
       _proc.returncode == 0 and _codes[1:3] == [-32600, -32600],
       (_proc.returncode, _codes, _proc.stderr))
 
+# --- 15. v2.9.0: contributor filter + model_rejected fallback ---
+_orig_oc_models = B._opencode_models
+B._opencode_models = lambda: ["opencode-go/iceman-contributor-free",
+                               "opencode/iceman-free"]
+_r_iceman = B.resolve_opencode_model("iceman")
+check("oc fuzzy match skips contributor model",
+      _r_iceman == "opencode/iceman-free", _r_iceman)
+_r_iceman_explicit = B.resolve_opencode_model("iceman-contributor-free")
+check("oc explicit contributor model respected",
+      _r_iceman_explicit == "opencode-go/iceman-contributor-free",
+      _r_iceman_explicit)
+B._opencode_models = _orig_oc_models
+
+check("cls trainingnotallowed -> model_rejected",
+      B._classify({"status": "error",
+                   "result": "400 Account.TrainingNotAllowed"}) == "model_rejected")
+check("cls trains-on-request-data -> model_rejected",
+      B._classify({"status": "error", "result":
+                   "Every provider serving this model trains on request data"}) == "model_rejected")
+
+_prev_run_once_v29 = B._run_once
+B.RATE_LIMIT_MEMORY.clear()
+_rej_calls = []
+def fake_rejected_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _rej_calls.append(model)
+    if model == "m_rej":
+        return {"status": "error", "result": "400 Account.TrainingNotAllowed",
+                "duration_seconds": 1}
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1,
+            "session_id": "ses_rej_ok"}
+_t_rej = time.time()
+B._run_once = fake_rejected_once
+_r_rej = B.run_task("p", "/tmp", 100, model="m_rej", fallback_chain=["m_ok"],
+                    executor="opencode")
+B._run_once = _prev_run_once_v29
+check("model_rejected switches fallback immediately",
+      _rej_calls == ["m_rej", "m_ok"] and _r_rej.get("status") == "done",
+      (_rej_calls, _r_rej))
+check("model_rejected remembered >=3600s",
+      B.RATE_LIMIT_MEMORY.get("opencode:m_rej", 0) >= _t_rej + 3599,
+      dict(B.RATE_LIMIT_MEMORY))
+B.RATE_LIMIT_MEMORY.clear()
+
+# --- 16. v2.9.0: cancel returns persisted session + steer_job ---
+B._save_job({"job_id": "cancel-session-job", "status": "running", "pid": None,
+             "type": "general", "repo_path": "/tmp", "instruction": "x",
+             "session_id": "ses_cancel_persist",
+             "created_at": "t", "created_epoch": time.time()})
+_rc_sess = B.tool_cancel_job({"job_id": "cancel-session-job"})
+check("cancel returns persisted session_id/resume_session",
+      _rc_sess.get("status") == "cancelled"
+      and _rc_sess.get("session_id") == "ses_cancel_persist"
+      and _rc_sess.get("resume_session") == "ses_cancel_persist", _rc_sess)
+
+_orig_spawn = B._spawn_background_job
+_orig_cancel_spy = B.tool_cancel_job
+_spawned_steer = []
+_cancel_spy_calls = []
+def _fake_spawn_steer(args, timeout):
+    _spawned_steer.append((dict(args), timeout))
+    return {"status": "queued", "job_id": "steer-new-job-%d" % len(_spawned_steer)}
+def _spy_cancel_steer(args):
+    _cancel_spy_calls.append(args.get("job_id"))
+    return _orig_cancel_spy(args)
+B._spawn_background_job = _fake_spawn_steer
+B.tool_cancel_job = _spy_cancel_steer
+
+B._save_job({"job_id": "steer-running-job", "status": "running", "pid": None,
+             "type": "write_code", "repo_path": "/tmp", "instruction": "旧指令",
+             "session_id": "ses_steer_live", "created_at": "t",
+             "created_epoch": time.time(),
+             "task_args": {"type": "write_code", "repo_path": "/tmp",
+                           "executor": "opencode", "instruction": "旧指令完整版"}})
+_r_steer_run = B.handle_call("workbuddy_steer_job", {
+    "job_id": "steer-running-job", "instruction": "追加新引导"})
+_st_old_steer = B._load_job("steer-running-job")
+_sp_steer_args = _spawned_steer[-1][0] if _spawned_steer else {}
+check("steer running cancels original job",
+      _st_old_steer.get("status") == "cancelled"
+      and "steer-running-job" in _cancel_spy_calls,
+      (_st_old_steer, _cancel_spy_calls))
+check("steer running resumes session/repo/type and combines instruction",
+      _sp_steer_args.get("resume_session") == "ses_steer_live"
+      and _sp_steer_args.get("repo_path") == "/tmp"
+      and _sp_steer_args.get("type") == "write_code"
+      and _sp_steer_args.get("executor") == "opencode"
+      and "旧指令完整版" in (_sp_steer_args.get("instruction") or "")
+      and "追加新引导" in (_sp_steer_args.get("instruction") or ""),
+      _sp_steer_args)
+check("steer running returns steered_from/resumed_session",
+      _r_steer_run.get("job_id") == "steer-new-job-1"
+      and _r_steer_run.get("steered_from") == "steer-running-job"
+      and _r_steer_run.get("resumed_session") == "ses_steer_live", _r_steer_run)
+
+B._save_job({"job_id": "steer-done-job", "status": "done",
+             "type": "general", "repo_path": "/tmp", "instruction": "旧任务",
+             "created_at": "t", "created_epoch": time.time(),
+             "task_args": {"type": "general", "repo_path": "/tmp",
+                           "executor": "codebuddy", "instruction": "旧任务完整版"},
+             "result": {"status": "done", "session_id": "ses_steer_done",
+                        "resume_session": "ses_steer_done"}})
+_cancel_spy_calls.clear()
+_r_steer_done = B.handle_call("workbuddy_steer_job", {
+    "job_id": "steer-done-job", "instruction": "继续收尾"})
+_sp_done_args = _spawned_steer[-1][0] if _spawned_steer else {}
+check("steer done skips cancel and resumes session",
+      "steer-done-job" not in _cancel_spy_calls
+      and _sp_done_args.get("resume_session") == "ses_steer_done"
+      and _sp_done_args.get("repo_path") == "/tmp"
+      and _sp_done_args.get("type") == "general"
+      and "继续收尾" in (_sp_done_args.get("instruction") or ""),
+      (_cancel_spy_calls, _sp_done_args))
+check("steer done returns steered_from/resumed_session",
+      _r_steer_done.get("steered_from") == "steer-done-job"
+      and _r_steer_done.get("resumed_session") == "ses_steer_done", _r_steer_done)
+B._spawn_background_job = _orig_spawn
+B.tool_cancel_job = _orig_cancel_spy
+
+# --- 17. v2.9.0: maintain tool ---
+B.RATE_LIMIT_MEMORY.clear()
+B.RATE_LIMIT_MEMORY["opencode:diag-model"] = time.time() + 300
+_diag = B.handle_call("workbuddy_maintain", {"action": "diagnose"})
+_diag_cli = _diag.get("cli_binaries") or {}
+check("maintain diagnose version/executor",
+      _diag.get("version") == "2.9.0" and _diag.get("executor") in ("codebuddy", "opencode"),
+      _diag)
+check("maintain diagnose CLI probe status",
+      isinstance(_diag_cli.get("codebuddy"), dict)
+      and isinstance(_diag_cli.get("opencode"), dict)
+      and "available" in _diag_cli.get("codebuddy", {})
+      and "available" in _diag_cli.get("opencode", {}), _diag_cli)
+check("maintain diagnose rate-limit/jobs/reports stats",
+      any(e.get("model") == "opencode:diag-model"
+          for e in _diag.get("recently_rate_limited", []))
+      and isinstance((_diag.get("jobs") or {}).get("files"), int)
+      and isinstance((_diag.get("jobs") or {}).get("bytes"), int)
+      and isinstance((_diag.get("reports") or {}).get("files"), int)
+      and isinstance((_diag.get("reports") or {}).get("bytes"), int), _diag)
+
+B.RATE_LIMIT_MEMORY.clear()
+B.RATE_LIMIT_MEMORY["opencode:clear-a"] = time.time() + 300
+B.RATE_LIMIT_MEMORY["codebuddy:clear-b"] = time.time() + 300
+_clr = B.handle_call("workbuddy_maintain", {"action": "clear_rate_limits"})
+check("maintain clear_rate_limits empties memory + count",
+      _clr.get("cleared") == 2 and B.RATE_LIMIT_MEMORY == {}, _clr)
+
+B._save_job({"job_id": "maint-zombie-dead", "status": "running", "pid": 99999999,
+             "type": "general", "repo_path": "/tmp", "instruction": "x",
+             "created_at": "t", "created_epoch": time.time() - 100})
+B._save_job({"job_id": "maint-zombie-fresh", "status": "running", "pid": None,
+             "type": "general", "repo_path": "/tmp", "instruction": "x",
+             "created_at": "t", "created_epoch": time.time()})
+B._save_job({"job_id": "maint-zombie-old-done", "status": "done", "pid": 99999999,
+             "type": "general", "repo_path": "/tmp", "instruction": "x",
+             "created_at": "t", "created_epoch": time.time() - 100})
+_rec = B.handle_call("workbuddy_maintain", {"action": "reconcile_jobs"})
+_zombie_st = B._load_job("maint-zombie-dead")
+check("maintain reconcile reclaims dead running job",
+      "maint-zombie-dead" in _rec.get("reclaimed", [])
+      and _zombie_st.get("status") == "error"
+      and _zombie_st.get("error") == "worker_exited_unexpectedly", (_rec, _zombie_st))
+check("maintain reconcile skips fresh spawn and terminal jobs",
+      "maint-zombie-fresh" not in _rec.get("reclaimed", [])
+      and "maint-zombie-old-done" not in _rec.get("reclaimed", [])
+      and B._load_job("maint-zombie-fresh").get("status") == "running"
+      and B._load_job("maint-zombie-old-done").get("status") == "done",
+      (_rec, B._load_job("maint-zombie-fresh"), B._load_job("maint-zombie-old-done")))
+
+_orig_jobs_dir, _orig_reports_dir = B.JOBS_DIR, B.REPORTS_DIR
+_prune_jobs_dir = os.path.join(_TMP, "maint-prune-jobs")
+_prune_reports_dir = os.path.join(_TMP, "maint-prune-reports")
+os.makedirs(_prune_jobs_dir, exist_ok=True)
+os.makedirs(_prune_reports_dir, exist_ok=True)
+B.JOBS_DIR = _prune_jobs_dir
+B.REPORTS_DIR = _prune_reports_dir
+B._save_job({"job_id": "maint-prune-old-done", "status": "done", "type": "general",
+             "repo_path": "/tmp", "instruction": "x", "created_at": "t",
+             "created_epoch": time.time()})
+B._save_job({"job_id": "maint-prune-old-running", "status": "running", "type": "general",
+             "repo_path": "/tmp", "instruction": "x", "created_at": "t",
+             "created_epoch": time.time()})
+B._save_job({"job_id": "maint-prune-fresh-done", "status": "done", "type": "general",
+             "repo_path": "/tmp", "instruction": "x", "created_at": "t",
+             "created_epoch": time.time()})
+_prune_old = time.time() - 8 * 86400
+for _jid in ("maint-prune-old-done", "maint-prune-old-running"):
+    os.utime(B._job_path(_jid), (_prune_old, _prune_old))
+_recent_report = os.path.join(_prune_reports_dir, "recent.md")
+with open(_recent_report, "w", encoding="utf-8") as _f:
+    _f.write("recent")
+_prune_now = time.time()
+for _i in range(205):
+    _rp = os.path.join(_prune_reports_dir, "old-%03d.md" % _i)
+    with open(_rp, "w", encoding="utf-8") as _f:
+        _f.write("old")
+    _ts = _prune_now - (20 + _i) * 86400
+    os.utime(_rp, (_ts, _ts))
+_pr = B.handle_call("workbuddy_maintain", {"action": "prune"})
+check("maintain prune removes 7d terminal jobs only",
+      _pr.get("jobs_removed") == 1
+      and not os.path.exists(B._job_path("maint-prune-old-done"))
+      and os.path.exists(B._job_path("maint-prune-old-running"))
+      and os.path.exists(B._job_path("maint-prune-fresh-done")), _pr)
+check("maintain prune trims reports >14d beyond newest 200",
+      _pr.get("reports_removed") == 6
+      and _pr.get("reports_kept") == 200
+      and os.path.exists(_recent_report)
+      and not os.path.exists(os.path.join(_prune_reports_dir, "old-204.md"))
+      and not os.path.exists(os.path.join(_prune_reports_dir, "old-199.md"))
+      and os.path.exists(os.path.join(_prune_reports_dir, "old-198.md")), _pr)
+B.JOBS_DIR, B.REPORTS_DIR = _orig_jobs_dir, _orig_reports_dir
+
 print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))
 for f in FAIL: print("  FAIL:", f)
 
