@@ -706,7 +706,7 @@ B.RATE_LIMIT_MEMORY["opencode:diag-model"] = time.time() + 300
 _diag = B.handle_call("workbuddy_maintain", {"action": "diagnose"})
 _diag_cli = _diag.get("cli_binaries") or {}
 check("maintain diagnose version/executor",
-      _diag.get("version") == "2.9.1" and _diag.get("executor") in ("codebuddy", "opencode"),
+      _diag.get("version") == "2.9.2" and _diag.get("executor") in ("codebuddy", "opencode"),
       _diag)
 check("maintain diagnose CLI probe status",
       isinstance(_diag_cli.get("codebuddy"), dict)
@@ -793,6 +793,119 @@ check("maintain prune trims reports >14d beyond newest 200",
       and not os.path.exists(os.path.join(_prune_reports_dir, "old-199.md"))
       and os.path.exists(os.path.join(_prune_reports_dir, "old-198.md")), _pr)
 B.JOBS_DIR, B.REPORTS_DIR = _orig_jobs_dir, _orig_reports_dir
+
+# --- 21. v2.9.2: concurrent tools/call dispatch & notifications/cancelled ---
+import io
+import threading
+_orig_handle_call = B.handle_call
+_orig_stdin, _orig_stdout = sys.stdin, sys.stdout
+try:
+    _slow_started = threading.Event()
+    _slow_release = threading.Event()
+    _cancel_seen = threading.Event()
+
+    def _mock_handle_call(name, args):
+        if name == "mock_slow":
+            _slow_started.set()
+            _slow_release.wait(timeout=3)
+            return {"ok": "slow"}
+        if name == "mock_fast":
+            return {"ok": "fast"}
+        if name == "mock_cancellable":
+            _slow_started.set()
+            deadline = time.time() + 3
+            while time.time() < deadline:
+                if B._is_request_cancelled():
+                    _cancel_seen.set()
+                    return {"status": "cancelled"}
+                time.sleep(0.02)
+            return {"status": "not_cancelled"}
+        return _orig_handle_call(name, args)
+
+    B.handle_call = _mock_handle_call
+
+    # 21a: fast ping & tool call complete while slow tool call is blocked
+    _pipe_r_fd, _pipe_w_fd = os.pipe()
+    _out_buf = io.StringIO()
+    _order = []
+
+    class _RecordingStdout:
+        def write(self, s):
+            _out_buf.write(s)
+            for ln in s.splitlines():
+                if ln.strip():
+                    try:
+                        _order.append(json.loads(ln).get("id"))
+                    except Exception:
+                        pass
+            return len(s)
+        def flush(self):
+            pass
+
+    sys.stdin = os.fdopen(_pipe_r_fd, "r", encoding="utf-8")
+    sys.stdout = _RecordingStdout()
+    _srv_t = threading.Thread(target=B.main, daemon=True)
+    _srv_t.start()
+    _pw = os.fdopen(_pipe_w_fd, "w", encoding="utf-8")
+    _pw.write(json.dumps({"jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                          "params": {"name": "mock_slow", "arguments": {}}}) + "\n")
+    _pw.flush()
+    _slow_started.wait(timeout=2)
+    _pw.write(json.dumps({"jsonrpc": "2.0", "id": 102, "method": "ping"}) + "\n")
+    _pw.write(json.dumps({"jsonrpc": "2.0", "id": 103, "method": "tools/call",
+                          "params": {"name": "mock_fast", "arguments": {}}}) + "\n")
+    _pw.flush()
+    _wait_fast = time.time() + 2
+    while time.time() < _wait_fast and (102 not in _order or 103 not in _order):
+        time.sleep(0.02)
+    _fast_before_slow = (102 in _order and 103 in _order and 101 not in _order)
+    _slow_release.set()
+    _pw.close()
+    _srv_t.join(timeout=3)
+    check("concurrent tools/call: ping & fast call do not wait for slow call",
+          _fast_before_slow and 101 in _order and not _srv_t.is_alive(), _order)
+
+    # 21b: notifications/cancelled sets request cancel_event and suppresses response
+    _slow_started.clear()
+    _cancel_seen.clear()
+    _pipe_r2, _pipe_w2 = os.pipe()
+    _out_buf2 = io.StringIO()
+    _ids2 = []
+
+    class _RecordingStdout2:
+        def write(self, s):
+            _out_buf2.write(s)
+            for ln in s.splitlines():
+                if ln.strip():
+                    try:
+                        _ids2.append(json.loads(ln).get("id"))
+                    except Exception:
+                        pass
+            return len(s)
+        def flush(self):
+            pass
+
+    sys.stdin = os.fdopen(_pipe_r2, "r", encoding="utf-8")
+    sys.stdout = _RecordingStdout2()
+    _srv_t2 = threading.Thread(target=B.main, daemon=True)
+    _srv_t2.start()
+    _pw2 = os.fdopen(_pipe_w2, "w", encoding="utf-8")
+    _pw2.write(json.dumps({"jsonrpc": "2.0", "id": 201, "method": "tools/call",
+                           "params": {"name": "mock_cancellable", "arguments": {}}}) + "\n")
+    _pw2.flush()
+    _slow_started.wait(timeout=2)
+    _pw2.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                           "params": {"requestId": 201}}) + "\n")
+    _pw2.flush()
+    _cancel_seen.wait(timeout=2)
+    _pw2.close()
+    _srv_t2.join(timeout=3)
+    check("notifications/cancelled aborts in-flight request & suppresses response",
+          _cancel_seen.is_set() and 201 not in _ids2 and not _srv_t2.is_alive(),
+          (_cancel_seen.is_set(), _ids2))
+finally:
+    B.handle_call = _orig_handle_call
+    sys.stdin, sys.stdout = _orig_stdin, _orig_stdout
 
 print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))
 for f in FAIL: print("  FAIL:", f)

@@ -1,4 +1,4 @@
-# WorkBuddy Bridge（CLI 模式，v2.9.1）
+# WorkBuddy Bridge（CLI 模式，v2.9.2）
 
 Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，双执行器可选）
 
@@ -169,3 +169,4 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.8.2：回归测试补齐与安全加固——① `_classify` 对 `status=="timeout"` 始终优先返回 `timeout`（结果文本含 429/SSL 也不误判回退或写限流记忆）；② `run_task` 带 `resume_session` 超时直接保留 `partial_output`/`session_id`，不降级重跑；③ 显式 `model`（`explicit_model=True`）不被限流记忆静默跳过；④ `make_brief` 对超长单行也截断到 800 字以内并附省略提示；⑤ job_id 路径穿越拒绝（`_validate_job_id`/`_job_path` 抛 `ValueError`），job 状态更新加锁且终态不可被后到写入覆盖；⑥ `poll_jobs` 的 `last_n` 限制 1..20，清理旧 job 只删终态、保留 running；⑦ `set_models` 拒绝非列表 `fallback_models` 与 opencode `default_model="auto"`；⑧ MCP 入口非法 JSON 返回 `-32700`、非 dict JSON 返回 `-32600` 不崩溃。文档同步当前槽位/后台与报告命名
 - v2.9.0：三项增强——① 规避 contributor 需训练授权模型（opencode 尾部/模糊匹配默认过滤含 `contributor` 的模型，显式指定才尊重）+ 故障分类新增 `model_rejected`（识别 `400 Account.TrainingNotAllowed`、`allow paid endpoints that train`、`trains on request data`、model not found/unavailable 等），记入限流记忆冷却至少 3600s 并立即切换回退链；② 任务进行中追加新引导——`_run_once` 支持 `on_progress` 实时从 JSON/JSONL 捕获 session id，后台 worker 实时持久化 `session_id` 并记录 `cli_pgid`，`cancel_job` 返回 `session_id`/`resume_session`，新增 `workbuddy_steer_job`；③ 新增 `workbuddy_maintain`（`diagnose` / `reconcile_jobs` / `prune` / `clear_rate_limits`）。离线回归补齐至 126 项断言
 - v2.9.1：进一步压缩回程上下文——新增可配置项 `brief_max_chars`（默认 400，合法范围 100~4000，`load_config` 越界/非法值自动归一化回落到 400），`make_brief` 默认上限由 800 降为 400 字（保留前 12 行与核心结论/改动文件/验证结果，超限附省略提示），review_code 与 `full_report_path` 完整报告落盘行为不变。离线回归补充至 132 项断言（默认 400 截断、配置覆盖、100/4000 边界与非法值回落）
+- v2.9.2：修复多对话/并行调用共享单 stdio 桥进程时的串行队头阻塞与 MCP 31m40s 超时问题——`main()` 将 `tools/call` 分发至独立工作线程并发执行，`_emit()` 加 stdout 写锁，`RATE_LIMIT_MEMORY`/`_OPENCODE_MODELS_CACHE` 加 `_STATE_LOCK`；新增 MCP `notifications/cancelled` 取消传播，客户端超时或取消时立即置位请求级取消事件并终止对应 CLI 子进程树，避免孤儿任务继续占用资源。离线回归补充至 134 项断言

@@ -44,7 +44,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.9.1"
+SERVER_VERSION = "2.9.2"
 CODEBUDDY_BIN = "codebuddy"
 # GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
 # be absent from PATH: fall back to the well-known install locations.
@@ -104,6 +104,7 @@ NETWORK_SIGNS = ("connection refused", "connection reset", "connection closed",
                  "连接超时", "断网")
 
 RATE_LIMIT_MEMORY = {}  # model_id -> Unix epoch seconds when the rate limit expires
+_STATE_LOCK = threading.RLock()
 
 # e.g. "将在 2026-12-20 20:29:25 UTC+8 重置"; supports UTC / UTC+08 / UTC-5 /
 # UTC+8:00 as well as bare +08:00 / Z offsets.
@@ -145,10 +146,11 @@ def _remember_rate_limit(rl_key, result, ttl_seconds):
     now = time.time()
     text = " ".join(str(result.get(k) or "") for k in ("message", "result"))
     reset_at = parse_rate_limit_reset(text)
-    if reset_at is not None and reset_at > now:
-        RATE_LIMIT_MEMORY[rl_key] = reset_at
-    else:
-        RATE_LIMIT_MEMORY[rl_key] = now + ttl_seconds
+    with _STATE_LOCK:
+        if reset_at is not None and reset_at > now:
+            RATE_LIMIT_MEMORY[rl_key] = reset_at
+        else:
+            RATE_LIMIT_MEMORY[rl_key] = now + ttl_seconds
 
 # ---------------------------------------------------------------- config ---
 
@@ -281,8 +283,9 @@ def _opencode_models():
     """Live list of available opencode models (provider/model ids), cached 5 min.
     `opencode models` prints one provider/model id per line (no --format json
     support on this subcommand)."""
-    if time.time() - _OPENCODE_MODELS_CACHE["ts"] < 300:
-        return _OPENCODE_MODELS_CACHE["models"]
+    with _STATE_LOCK:
+        if time.time() - _OPENCODE_MODELS_CACHE["ts"] < 300:
+            return list(_OPENCODE_MODELS_CACHE["models"])
     bin_path = _opencode_bin()
     if not bin_path:
         return []
@@ -311,7 +314,8 @@ def _opencode_models():
                 if isinstance(mid, str) and mid:
                     models.append(mid)
         if models:
-            _OPENCODE_MODELS_CACHE.update(ts=time.time(), models=models)
+            with _STATE_LOCK:
+                _OPENCODE_MODELS_CACHE.update(ts=time.time(), models=models)
         return models
     except Exception:
         return []
@@ -563,16 +567,66 @@ def _parse_output(out, err, returncode, executor="codebuddy", lenient=False):
 _ACTIVE_CLI_PROCS = set()
 _ACTIVE_CLI_LOCK = threading.Lock()
 _CURRENT_JOB_ID = None
+_REQUEST_LOCAL = threading.local()
+_INFLIGHT_REQS = {}  # req_id -> {"cancel_event": Event, "procs": set}
+_INFLIGHT_LOCK = threading.Lock()
+_STDOUT_LOCK = threading.Lock()
+
+
+def _current_request_ctx():
+    return getattr(_REQUEST_LOCAL, "ctx", None)
+
+
+def _is_request_cancelled():
+    ctx = _current_request_ctx()
+    return bool(ctx and ctx["cancel_event"].is_set())
+
+
+def _cancel_request(req_id):
+    """Mark an in-flight JSON-RPC request as cancelled and kill its CLI trees."""
+    with _INFLIGHT_LOCK:
+        ctx = _INFLIGHT_REQS.get(req_id)
+        if not ctx:
+            return False
+        ctx["cancel_event"].set()
+        procs = list(ctx["procs"])
+    for p in procs:
+        _kill_process_tree(p)
+    return True
+
+
+def _cancel_all_inflight():
+    with _INFLIGHT_LOCK:
+        items = list(_INFLIGHT_REQS.values())
+        procs = []
+        for ctx in items:
+            ctx["cancel_event"].set()
+            procs.extend(ctx["procs"])
+    for p in procs:
+        _kill_process_tree(p)
 
 
 def _register_cli_proc(proc):
     with _ACTIVE_CLI_LOCK:
         _ACTIVE_CLI_PROCS.add(proc)
+    ctx = _current_request_ctx()
+    if ctx is not None:
+        killed = False
+        with _INFLIGHT_LOCK:
+            ctx["procs"].add(proc)
+            if ctx["cancel_event"].is_set():
+                killed = True
+        if killed:
+            _kill_process_tree(proc)
 
 
 def _unregister_cli_proc(proc):
     with _ACTIVE_CLI_LOCK:
         _ACTIVE_CLI_PROCS.discard(proc)
+    ctx = _current_request_ctx()
+    if ctx is not None:
+        with _INFLIGHT_LOCK:
+            ctx["procs"].discard(proc)
 
 
 def _kill_active_cli_processes():
@@ -652,6 +706,12 @@ def _timeout_result(timeout, started, proc, out, err, executor):
 def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebuddy",
               on_progress=None):
     started = time.time()
+    if _is_request_cancelled():
+        return {
+            "status": "cancelled",
+            "duration_seconds": 0,
+            "message": "Request cancelled by MCP client.",
+        }
     if executor == "opencode":
         bin_path = _opencode_bin()
         if not bin_path:
@@ -755,8 +815,36 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
 
         out_thread.start()
         err_thread.start()
+        ctx = _current_request_ctx()
+        cancel_ev = ctx["cancel_event"] if ctx is not None else None
         try:
-            proc.wait(timeout=timeout)
+            if cancel_ev is None:
+                proc.wait(timeout=timeout)
+            else:
+                wait_deadline = started + timeout
+                while True:
+                    if cancel_ev.is_set():
+                        _kill_process_tree(proc)
+                        out_thread.join(timeout=2)
+                        err_thread.join(timeout=2)
+                        try:
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
+                        _unregister_cli_proc(proc)
+                        return {
+                            "status": "cancelled",
+                            "duration_seconds": round(time.time() - started),
+                            "message": "Request cancelled by MCP client.",
+                        }
+                    left = wait_deadline - time.time()
+                    if left <= 0:
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                    try:
+                        proc.wait(timeout=min(0.5, left))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
         except subprocess.TimeoutExpired:
             _kill_process_tree(proc)
             out_thread.join(timeout=2)
@@ -946,9 +1034,11 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
     now = time.time()
     rl_key = "%s:%s" % (executor, model) if model else None
     # prune expired rate-limit memory entries
-    for m in [m for m, exp in RATE_LIMIT_MEMORY.items() if exp <= now]:
-        del RATE_LIMIT_MEMORY[m]
-    if rl_key and rl_key in RATE_LIMIT_MEMORY and not explicit_model:
+    with _STATE_LOCK:
+        for m in [m for m, exp in list(RATE_LIMIT_MEMORY.items()) if exp <= now]:
+            RATE_LIMIT_MEMORY.pop(m, None)
+        rl_hit = bool(rl_key and rl_key in RATE_LIMIT_MEMORY and not explicit_model)
+    if rl_hit:
         chain_all = fallback_chain if fallback_chain is not None else cfg.get(
             "opencode_fallback_models" if executor == "opencode" else "fallback_models", [])
         if chain_all:  # empty chain -> keep the default, let it fail honestly
@@ -972,6 +1062,15 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
     result = None
 
     while True:
+        if _is_request_cancelled():
+            result = {
+                "status": "cancelled",
+                "duration_seconds": round(time.time() - (deadline - timeout)),
+                "message": "Request cancelled by MCP client.",
+            }
+            if last_session_id:
+                result["session_id"] = last_session_id
+            break
         remaining = int(deadline - time.time())
         if remaining < 20:
             result = {
@@ -999,6 +1098,9 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
                                resume=resume_active, executor=executor)
         if result.get("session_id"):
             last_session_id = result["session_id"]
+        if result.get("status") == "cancelled" or _is_request_cancelled():
+            result["status"] = "cancelled"
+            break
         kind = _classify(result)
         attempts.append({
             "model": model,
@@ -1474,14 +1576,15 @@ def tool_get_models():
     cfg = load_config()
     now = time.time()
     limited = []
-    for m, exp in list(RATE_LIMIT_MEMORY.items()):
-        if exp <= now:
-            del RATE_LIMIT_MEMORY[m]
-        else:
-            limited.append({
-                "model": m,
-                "remaining_minutes": round(max(exp - now, 0) / 60.0, 1),
-            })
+    with _STATE_LOCK:
+        for m, exp in list(RATE_LIMIT_MEMORY.items()):
+            if exp <= now:
+                RATE_LIMIT_MEMORY.pop(m, None)
+            else:
+                limited.append({
+                    "model": m,
+                    "remaining_minutes": round(max(exp - now, 0) / 60.0, 1),
+                })
     return {
         "executor": cfg.get("executor", "codebuddy"),
         "config": cfg,
@@ -2216,8 +2319,9 @@ def tool_maintain(args):
             "reports_kept": reports_kept,
         }
 
-    count = len(RATE_LIMIT_MEMORY)
-    RATE_LIMIT_MEMORY.clear()
+    with _STATE_LOCK:
+        count = len(RATE_LIMIT_MEMORY)
+        RATE_LIMIT_MEMORY.clear()
     return {"action": "clear_rate_limits", "cleared": count, "count": count}
 
 
@@ -2369,11 +2473,39 @@ def handle_call(name, args):
 def main():
     def _emit(resp):
         try:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            payload = json.dumps(resp) + "\n"
+            with _STDOUT_LOCK:
+                sys.stdout.write(payload)
+                sys.stdout.flush()
             return True
         except BrokenPipeError:
+            _cancel_all_inflight()
             return False
+
+    worker_threads = []
+
+    def _run_tool_call(req_id, tool_name, tool_args, ctx):
+        _REQUEST_LOCAL.ctx = ctx
+        try:
+            try:
+                result = handle_call(tool_name, tool_args)
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]},
+                }
+            except Exception as e:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"content": [{"type": "text", "text": "ERROR: %s" % e}], "isError": True},
+                }
+            if not ctx["cancel_event"].is_set():
+                _emit(resp)
+        finally:
+            _REQUEST_LOCAL.ctx = None
+            with _INFLIGHT_LOCK:
+                _INFLIGHT_REQS.pop(req_id, None)
 
     for line in sys.stdin:
         line = line.strip()
@@ -2393,9 +2525,13 @@ def main():
             continue
         method = msg.get("method")
         req_id = msg.get("id")
-        if req_id is None:
-            continue  # notification
         params = msg.get("params")
+        if req_id is None:
+            if method == "notifications/cancelled" and isinstance(params, dict):
+                target_id = params.get("requestId")
+                if target_id is not None:
+                    _cancel_request(target_id)
+            continue  # notification
         if params is None:
             params = {}
         elif not isinstance(params, dict):
@@ -2414,34 +2550,44 @@ def main():
                     "serverInfo": {"name": "workbuddy-bridge", "version": SERVER_VERSION},
                 },
             }
+            if not _emit(resp):
+                return
         elif method == "tools/list":
-            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+            if not _emit({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}):
+                return
         elif method == "tools/call":
-            try:
-                # MCP spec field is "arguments"; "args" kept as a legacy fallback
-                result = handle_call(params.get("name"),
-                                     params.get("arguments") or params.get("args") or {})
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]},
-                }
-            except Exception as e:
-                resp = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"content": [{"type": "text", "text": "ERROR: %s" % e}], "isError": True},
-                }
+            # Dispatch each tools/call in its own worker thread so a long-running
+            # synchronous workbuddy_run_task in one conversation never blocks
+            # ping, workbuddy_maintain, workbuddy_poll_jobs, or another
+            # conversation's tool calls (which previously caused MCP client
+            # timeoutSeconds deadline exceeded errors).
+            ctx = {"cancel_event": threading.Event(), "procs": set()}
+            with _INFLIGHT_LOCK:
+                _INFLIGHT_REQS[req_id] = ctx
+            t = threading.Thread(
+                target=_run_tool_call,
+                args=(req_id, params.get("name"),
+                      params.get("arguments") or params.get("args") or {}, ctx),
+                daemon=True,
+            )
+            worker_threads = [w for w in worker_threads if w.is_alive()]
+            worker_threads.append(t)
+            t.start()
         elif method == "ping":
-            resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+            if not _emit({"jsonrpc": "2.0", "id": req_id, "result": {}}):
+                return
         else:
-            resp = {
+            if not _emit({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "error": {"code": -32601, "message": "Method not found: %s" % method},
-            }
-        if not _emit(resp):
-            return  # client closed the stream; nothing left to serve
+            }):
+                return
+
+    # stdin closed (EOF): wait for any in-flight tool calls to finish writing
+    # their responses before exiting cleanly.
+    for w in worker_threads:
+        w.join()
 
 
 if __name__ == "__main__":
