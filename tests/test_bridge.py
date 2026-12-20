@@ -2,7 +2,7 @@
 """Regression tests (mocked CLI): core v2.4 behaviour + opencode executor,
 slot routing, pre-classification and MCP-layer handling. Runs offline and
 never touches the real config / ledger / reports. Exit code 1 on failure."""
-import json, os, sys, types, unittest
+import json, os, sys, types, unittest, subprocess
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import bridge_server as B
 import datetime, time
@@ -18,6 +18,7 @@ B.CONFIG_PATH = os.path.join(_TMP, "config.json")
 B.LEDGER_PATH = os.path.join(_TMP, "LEDGER.md")
 B.REPORTS_DIR = os.path.join(_TMP, "reports")
 os.makedirs(B.REPORTS_DIR, exist_ok=True)
+B.JOBS_DIR = os.path.join(_TMP, "jobs")
 
 PASS, FAIL = [], []
 def check(name, cond, extra=""):
@@ -406,6 +407,141 @@ try:
 except ValueError:
     check("bad executor rejected at spawn", True)
 check("no job file for rejected spawn", set(os.listdir(B.JOBS_DIR)) == jobs_before)
+
+# --- 14. v2.8.2: regression fixes ---
+# _classify: timeout always wins, even if result mentions 429 / SSL
+for _txt in ("429 rate limit", "SSL handshake failed", "429 rate limit / SSL"):
+    check("cls timeout not misclassified (%s)" % _txt,
+          B._classify({"status": "timeout", "result": _txt}) == "timeout")
+
+# run_task with resume_session + timeout: no fresh rerun, keeps partial output + session
+_prev_run_once = B._run_once
+B.RATE_LIMIT_MEMORY.clear()
+_timeout_calls = []
+def fake_timeout_resume(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _timeout_calls.append((model, resume))
+    return {"status": "timeout", "result": "429 rate limit SSL", "partial_output": "部分进度",
+            "session_id": "ses_resume_timeout", "duration_seconds": 1}
+B._run_once = fake_timeout_resume
+r = B.run_task("p", "/tmp", 100, model="m1", fallback_chain=["m2"],
+               resume="ses_prev", executor="codebuddy")
+check("resume timeout no fallback/rerun", _timeout_calls == [("m1", "ses_prev")], _timeout_calls)
+check("resume timeout keeps partial_output+session_id",
+      r.get("status") == "timeout" and r.get("partial_output") == "部分进度"
+      and r.get("session_id") == "ses_resume_timeout"
+      and r.get("resume_session") == "ses_resume_timeout", r)
+check("timeout result not remembered as rate limit", B.RATE_LIMIT_MEMORY == {},
+      dict(B.RATE_LIMIT_MEMORY))
+
+# run_task explicit_model bypasses RATE_LIMIT_MEMORY; non-explicit model still skips
+B.RATE_LIMIT_MEMORY.clear()
+B.RATE_LIMIT_MEMORY["codebuddy:m1"] = time.time() + 600
+_explicit_calls = []
+def fake_explicit_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _explicit_calls.append(model)
+    return {"status": "done", "result": "ok", "duration_seconds": 1, "session_id": "s_exp"}
+B._run_once = fake_explicit_once
+r = B.run_task("p", "/tmp", 100, model="m1", fallback_chain=["m2"],
+               executor="codebuddy", explicit_model=True)
+check("explicit model not skipped by rate-limit memory",
+      _explicit_calls == ["m1"] and r.get("model") == "m1"
+      and "primary_skipped" not in r, (r, _explicit_calls))
+_explicit_calls.clear()
+r = B.run_task("p", "/tmp", 100, model="m1", fallback_chain=["m2"],
+               executor="codebuddy", explicit_model=False)
+check("non-explicit model skipped by rate-limit memory",
+      _explicit_calls == ["m2"] and r.get("model") == "m2"
+      and r.get("primary_skipped") == "m1", (r, _explicit_calls))
+B.RATE_LIMIT_MEMORY.clear()
+B._run_once = _prev_run_once
+
+# make_brief truncates a single huge line to BRIEF_MAX_CHARS with an ellipsis hint
+_brief = B.make_brief("x" * 2000)
+check("make_brief single long line capped",
+      len(_brief) <= B.BRIEF_MAX_CHARS and "…" in _brief,
+      (len(_brief), _brief[-40:]))
+
+# job_id path traversal rejected by both _validate_job_id and _job_path
+for _bad_id in ("../etc/passwd", "/tmp/x"):
+    try:
+        B._validate_job_id(_bad_id)
+        check("validate_job_id rejects %s" % _bad_id, False)
+    except ValueError:
+        check("validate_job_id rejects %s" % _bad_id, True)
+    try:
+        B._job_path(_bad_id)
+        check("job_path rejects %s" % _bad_id, False)
+    except ValueError:
+        check("job_path rejects %s" % _bad_id, True)
+
+# poll_jobs last_n clamping to 1..20
+for _i in range(21):
+    B._save_job({"job_id": "clampjob-%02d" % _i, "status": "done", "type": "general",
+                 "repo_path": "/tmp", "instruction": "x", "created_at": "t",
+                 "created_epoch": time.time()})
+_poll_neg = B.tool_poll_jobs({"last_n": -1})
+_poll_big = B.tool_poll_jobs({"last_n": 999})
+check("poll last_n=-1 clamps to 1", len(_poll_neg.get("jobs", [])) == 1, _poll_neg)
+check("poll last_n=999 clamps to 20", len(_poll_big.get("jobs", [])) == 20,
+      len(_poll_big.get("jobs", [])))
+
+# _update_job terminal protection: cancelled cannot be overwritten by later done
+B._save_job({"job_id": "term-protect", "status": "running", "type": "general",
+             "repo_path": "/tmp", "instruction": "x", "created_at": "t",
+             "created_epoch": time.time()})
+def _set_cancelled(cur):
+    cur["status"] = "cancelled"
+    return cur
+def _set_done(cur):
+    cur["status"] = "done"
+    return cur
+B._update_job("term-protect", _set_cancelled)
+_term = B._update_job("term-protect", _set_done)
+check("terminal cancelled not overwritten by later done",
+      _term.get("status") == "cancelled"
+      and B._load_job("term-protect").get("status") == "cancelled", _term)
+
+# _prune_old_jobs deletes old terminal jobs but keeps old running jobs
+B._save_job({"job_id": "prune-old-running", "status": "running", "type": "general",
+             "repo_path": "/tmp", "instruction": "x", "created_at": "t",
+             "created_epoch": time.time()})
+B._save_job({"job_id": "prune-old-done", "status": "done", "type": "general",
+             "repo_path": "/tmp", "instruction": "x", "created_at": "t",
+             "created_epoch": time.time()})
+_old_ts = time.time() - 8 * 86400
+for _jid in ("prune-old-running", "prune-old-done"):
+    os.utime(B._job_path(_jid), (_old_ts, _old_ts))
+B._prune_old_jobs()
+check("prune keeps old running job", os.path.exists(B._job_path("prune-old-running")))
+check("prune deletes old terminal job", not os.path.exists(B._job_path("prune-old-done")))
+
+# workbuddy_set_models input validation
+try:
+    B.handle_call("workbuddy_set_models", {"fallback_models": "glm"})
+    check("set_models rejects non-list fallback_models", False)
+except ValueError:
+    check("set_models rejects non-list fallback_models", True)
+try:
+    B.handle_call("workbuddy_set_models", {"executor": "opencode", "default_model": "auto"})
+    check("set_models rejects opencode default_model auto", False)
+except ValueError:
+    check("set_models rejects opencode default_model auto", True)
+check("invalid set_models calls leave config unchanged",
+      B.load_config().get("executor") == "codebuddy")
+
+# MCP JSON-RPC stdio entry: malformed JSON -32700, non-dict JSON -32600 (no crash)
+_bridge_script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              "bridge_server.py")
+_proc = subprocess.run([sys.executable, _bridge_script],
+                       input='{not json\n[]\nnull\n',
+                       capture_output=True, text=True, timeout=15)
+_resps = [json.loads(ln) for ln in _proc.stdout.splitlines() if ln.strip()]
+_codes = [((r.get("error") or {}).get("code")) for r in _resps]
+check("mcp malformed json -> -32700", _proc.returncode == 0 and _codes[:1] == [-32700],
+      (_proc.returncode, _codes, _proc.stderr))
+check("mcp non-dict json -> -32600 without crash",
+      _proc.returncode == 0 and _codes[1:3] == [-32600, -32600],
+      (_proc.returncode, _codes, _proc.stderr))
 
 print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))
 for f in FAIL: print("  FAIL:", f)

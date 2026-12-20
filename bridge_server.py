@@ -3,8 +3,9 @@
 WorkBuddy Bridge (CLI mode) - MCP stdio server for Google Antigravity.
 
 Delegates coding tasks from Antigravity to a local coding CLI executor in
-headless mode. Tasks run synchronously; the tool call returns when the CLI
-finishes. Two executors are supported, switchable per call or via config:
+headless mode. Tasks run synchronously by default (background=true detaches
+them into a long-lived worker process). Two executors are supported,
+switchable per call or via config:
 - codebuddy: WorkBuddy Code CLI (Tencent official model channel)
 - opencode:  OpenCode CLI (Anthropic / OpenAI / Google / ... with the user's
   own `opencode auth login` credentials)
@@ -28,6 +29,7 @@ Features:
   runtime via the workbuddy_set_models tool.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -37,10 +39,12 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.8.1"
+SERVER_VERSION = "2.8.2"
 CODEBUDDY_BIN = "codebuddy"
 # GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
 # be absent from PATH: fall back to the well-known install locations.
@@ -397,8 +401,14 @@ def make_brief(text):
         if used >= BRIEF_MAX_CHARS:
             break
     brief = "\n".join(brief_lines)
-    if len(brief) < len(text):
-        brief += "\n…（已精简，完整报告见 full_report_path）"
+    truncated = len(brief) < len(text)
+    if len(brief) > BRIEF_MAX_CHARS:
+        truncated = True
+    if truncated:
+        hint = "\n…（已精简，完整报告见 full_report_path）"
+        if len(brief) + len(hint) > BRIEF_MAX_CHARS:
+            brief = brief[:max(BRIEF_MAX_CHARS - len(hint), 0)]
+        brief += hint
     return brief
 
 
@@ -524,6 +534,43 @@ def _parse_output(out, err, returncode, executor="codebuddy", lenient=False):
     return result_text, is_error, session_id
 
 
+_ACTIVE_CLI_PROCS = set()
+_ACTIVE_CLI_LOCK = threading.Lock()
+_CURRENT_JOB_ID = None
+
+
+def _register_cli_proc(proc):
+    with _ACTIVE_CLI_LOCK:
+        _ACTIVE_CLI_PROCS.add(proc)
+
+
+def _unregister_cli_proc(proc):
+    with _ACTIVE_CLI_LOCK:
+        _ACTIVE_CLI_PROCS.discard(proc)
+
+
+def _kill_active_cli_processes():
+    with _ACTIVE_CLI_LOCK:
+        procs = list(_ACTIVE_CLI_PROCS)
+    for p in procs:
+        _kill_process_tree(p)
+
+
+def _record_job_cli_pgid(pgid):
+    job_id = _CURRENT_JOB_ID
+    if not job_id:
+        return
+    try:
+        def _upd(cur):
+            if not cur or cur.get("status") != "running":
+                return None
+            cur["cli_pgid"] = pgid
+            return cur
+        _update_job(job_id, _upd)
+    except Exception:
+        pass
+
+
 def _kill_process_tree(proc):
     # kill the whole process group: the CLI spawns grandchildren that a
     # plain proc.kill() would leave behind, still burning CPU/tokens
@@ -623,6 +670,8 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
     except PermissionError:
         return {"status": "error", "message": "repo_path is not accessible: %s" % repo_path}
 
+    _register_cli_proc(proc)
+    _record_job_cli_pgid(proc.pid)
     out_chunks, err_chunks = [], []
     stream_mode = (getattr(proc, "stdout", None) is not None and
                    hasattr(proc, "wait"))
@@ -655,6 +704,7 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
                 proc.wait(timeout=2)
             except Exception:
                 pass
+            _unregister_cli_proc(proc)
             return _timeout_result(
                 timeout, started, proc,
                 "".join(out_chunks), "".join(err_chunks), executor)
@@ -674,8 +724,10 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
                 proc.communicate(timeout=5)
             except Exception:
                 pass
+            _unregister_cli_proc(proc)
             return _timeout_result(timeout, started, proc, out, err, executor)
 
+    _unregister_cli_proc(proc)
     duration = round(time.time() - started)
     out = (out or "").strip()
     err = (err or "").strip()
@@ -726,21 +778,21 @@ def _classify(result):
     misclassified and re-run. For status "done" we only trust failure
     signatures in the head of a one-liner-sized text — genuine CLI errors
     (rate limit / network / overload) are all short single lines."""
-    if result.get("status") == "auth_required":
-        return "auth"
     status = result.get("status")
+    if status == "timeout":
+        return "timeout"
+    if status == "auth_required":
+        return "auth"
     text = (result.get("result") or result.get("message") or "").strip()
     lower = text.lower()
 
-    if status in ("error", "timeout"):
+    if status == "error":
         if any(s.lower() in lower for s in RATE_LIMIT_SOFT_SIGNS):
             return "rate_limit_soft"
         if any(s.lower() in lower for s in RATE_LIMIT_HARD_SIGNS):
             return "rate_limit_hard"
         if any(s.lower() in lower for s in NETWORK_SIGNS):
             return "network"
-        if status == "timeout":
-            return "timeout"
         return "other"
 
     # status == "done": CLI sometimes emits errors with exit 0 / is_error=false,
@@ -807,7 +859,7 @@ def classify_slot(instruction, declared_type, timeout, repo_path):
 
 
 def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
-             resume=None, executor="codebuddy"):
+             resume=None, executor="codebuddy", explicit_model=False):
     """Run with failure classification and recovery. All recovery attempts
     share the `timeout` budget. Strategy:
       - hard rate limit  -> next model in fallback chain (immediately)
@@ -830,7 +882,7 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
     # prune expired rate-limit memory entries
     for m in [m for m, exp in RATE_LIMIT_MEMORY.items() if exp <= now]:
         del RATE_LIMIT_MEMORY[m]
-    if rl_key and rl_key in RATE_LIMIT_MEMORY:
+    if rl_key and rl_key in RATE_LIMIT_MEMORY and not explicit_model:
         chain_all = fallback_chain if fallback_chain is not None else cfg.get(
             "opencode_fallback_models" if executor == "opencode" else "fallback_models", [])
         if chain_all:  # empty chain -> keep the default, let it fail honestly
@@ -878,18 +930,21 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
             "duration_seconds": result.get("duration_seconds"),
             "resumed": bool(resume_active),
         })
-        if kind is not None and resume_active:
+        if kind is not None and resume_active and kind not in ("auth", "timeout"):
             # The resumed session is stale/gone (or failed for a transient
             # reason): drop it and retry once as a fresh session.
             resume_active = None
-            if kind != "auth":
-                if kind in ("rate_limit_hard", "rate_limit_soft"):
-                    _remember_rate_limit(rl_key, result, ttl)
-                continue
+            if kind in ("rate_limit_hard", "rate_limit_soft"):
+                _remember_rate_limit(rl_key, result, ttl)
+            continue
 
         if kind is None:
             break  # success
         if kind == "auth":
+            break
+        if kind == "timeout":
+            # Never degrade a timed-out resumed session by re-running fresh:
+            # keep the partial output and session id intact for the planner.
             break
         if kind in ("rate_limit_hard", "rate_limit_soft"):
             _remember_rate_limit(rl_key, result, ttl)
@@ -926,6 +981,7 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
         break  # other / hung
 
     result["executor"] = executor
+    result["resumed_session"] = bool(resume_active)
     # On timeout, surface the session id so the planner can resume the same
     # session and continue from the partially captured progress.
     if result.get("status") == "timeout":
@@ -965,7 +1021,7 @@ def append_ledger(task_args, repo_path, requested_model, result, report_path=Non
     (atomic per write on POSIX for lines of this size)."""
     ts = time.strftime("%Y-%m-%dT%H:%M:%S")
     attempts = result.get("attempts") or []
-    final_model = attempts[-1]["model"] if attempts else (requested_model or load_config().get("default_model"))
+    final_model = result.get("model") or (attempts[-1]["model"] if attempts else (requested_model or load_config().get("default_model")))
     recovery = ""
     rec = result.get("recovery")
     if rec:
@@ -1234,15 +1290,27 @@ def tool_set_models(args):
     chain_key = "opencode_fallback_models" if executor == "opencode" else "fallback_models"
     resolver = resolve_opencode_model if executor == "opencode" else resolve_model
     if args.get("default_model") is not None:
-        resolved = resolver(args["default_model"])
+        raw_default = args["default_model"]
+        if not isinstance(raw_default, str) or not raw_default.strip():
+            raise ValueError("default_model 必须是非空字符串")
+        if executor == "opencode" and raw_default.strip().lower() in ("auto", "default"):
+            raise ValueError("opencode default_model 不能设为 auto/default")
+        resolved = resolver(raw_default.strip())
         if resolved is None:
             raise ValueError("default_model 不能设为 auto/default")
+        if executor == "opencode" and str(resolved).strip().lower() in ("auto", "default"):
+            raise ValueError("opencode default_model 不能设为 auto/default")
         cfg[default_key] = resolved
         changed.append("%s=%s" % (default_key, resolved))
     if args.get("fallback_models") is not None:
+        fb = args["fallback_models"]
+        if not isinstance(fb, list):
+            raise ValueError("fallback_models 必须是字符串数组")
         chain = []
-        for m in args["fallback_models"]:
-            r = resolver(m)
+        for m in fb:
+            if not isinstance(m, str) or not m.strip():
+                raise ValueError("fallback_models 元素必须是非空字符串")
+            r = resolver(m.strip())
             if r and r not in chain:
                 chain.append(r)
         if not chain:
@@ -1257,7 +1325,12 @@ def tool_set_models(args):
         for k, v in slots_in.items():
             if k not in OPENCODE_SLOT_KEYS:
                 raise ValueError("opencode_slots 键只能是 code/general/free，收到: %s" % k)
-            slots[k] = resolve_opencode_model(v) if v else None
+            if not isinstance(v, str) or not v.strip():
+                raise ValueError("opencode_slots 的值必须是非空字符串")
+            resolved_slot = resolve_opencode_model(v.strip())
+            if not isinstance(resolved_slot, str) or not resolved_slot.strip():
+                raise ValueError("opencode_slots 的值无法解析: %s" % k)
+            slots[k] = resolved_slot
         cfg["opencode_model_slots"] = slots
         changed.append("opencode_model_slots=%s" % slots)
     if changed:
@@ -1287,26 +1360,123 @@ def tool_get_models():
 
 # ------------------------------------------- background jobs (v2.8.0) -------
 
-def _job_path(job_id):
-    return os.path.join(JOBS_DIR, "%s.json" % job_id)
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+TERMINAL_JOB_STATUSES = ("done", "error", "timeout", "cancelled", "auth_required")
 
 
-def _load_job(job_id):
+def _validate_job_id(job_id):
+    """Allow canonical job ids plus safe custom test ids; reject traversal."""
+    if not isinstance(job_id, str) or not job_id:
+        raise ValueError("非法 job_id: %r" % (job_id,))
+    if ".." in job_id or "/" in job_id or "\\" in job_id or os.sep in job_id:
+        raise ValueError("非法 job_id: %r" % (job_id,))
+    if not JOB_ID_RE.match(job_id):
+        raise ValueError("非法 job_id: %r" % (job_id,))
+    return job_id
+
+
+def _ensure_under_jobs_dir(path):
+    base = os.path.realpath(JOBS_DIR)
+    target = os.path.realpath(path)
     try:
-        with open(_job_path(job_id), encoding="utf-8") as f:
+        inside = os.path.commonpath([base, target]) == base
+    except Exception:
+        inside = False
+    if not inside:
+        raise ValueError("job 路径越界: %s" % path)
+    return target
+
+
+def _job_path(job_id):
+    job_id = _validate_job_id(job_id)
+    return _ensure_under_jobs_dir(os.path.join(JOBS_DIR, "%s.json" % job_id))
+
+
+def _job_log_path(job_id):
+    job_id = _validate_job_id(job_id)
+    return _ensure_under_jobs_dir(os.path.join(JOBS_DIR, "%s.log" % job_id))
+
+
+@contextmanager
+def _jobs_lock():
+    os.makedirs(JOBS_DIR, exist_ok=True)
+    lock_path = os.path.join(JOBS_DIR, ".jobs.lock")
+    lock_file = open(lock_path, "a+")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
+
+
+def _write_job_unlocked(path, state):
+    tmp = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+
+
+def _read_job_unlocked(path):
+    try:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return None
 
 
+def _load_job(job_id):
+    try:
+        return _read_job_unlocked(_job_path(job_id))
+    except Exception:
+        return None
+
+
 def _save_job(state):
-    """Atomic write so a concurrent poll never reads a half-written state."""
+    """Atomic write so a concurrent poll never reads a half-written state.
+    Terminal states are immutable: later writes cannot overwrite them."""
+    if not isinstance(state, dict) or "job_id" not in state:
+        raise ValueError("job state 缺少 job_id")
+    job_id = _validate_job_id(state["job_id"])
     os.makedirs(JOBS_DIR, exist_ok=True)
-    path = _job_path(state["job_id"])
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    with _jobs_lock():
+        path = _job_path(job_id)
+        existing = _read_job_unlocked(path)
+        if isinstance(existing, dict) and existing.get("status") in TERMINAL_JOB_STATUSES:
+            return existing
+        _write_job_unlocked(path, state)
+        return state
+
+
+def _update_job(job_id, updater):
+    """Locked read-modify-write for an existing job state. Returns the
+    resulting state, or the untouched terminal state if already finished."""
+    job_id = _validate_job_id(job_id)
+    os.makedirs(JOBS_DIR, exist_ok=True)
+    with _jobs_lock():
+        path = _job_path(job_id)
+        current = _read_job_unlocked(path)
+        if not isinstance(current, dict):
+            return None
+        if current.get("status") in TERMINAL_JOB_STATUSES:
+            return current
+        updated = updater(dict(current))
+        if updated is None:
+            return current
+        if not isinstance(updated, dict):
+            return current
+        updated["job_id"] = job_id
+        _write_job_unlocked(path, updated)
+        return updated
 
 
 def _spawn_background_job(args, timeout):
@@ -1314,7 +1484,11 @@ def _spawn_background_job(args, timeout):
     survives Antigravity/bridge restarts (own session, DEVNULL stdin) and is
     bounded by background_max_seconds instead of the sync call cap."""
     cfg = load_config()
-    max_seconds = int(cfg.get("background_max_seconds", 21600))
+    try:
+        max_seconds = int(cfg.get("background_max_seconds", 21600))
+    except (TypeError, ValueError):
+        max_seconds = 21600
+    max_seconds = max(60, min(max_seconds, 86400))
     job_id = time.strftime("%Y%m%d-%H%M%S") + ("-b%04d" % (time.time() * 1000 % 10000))
     state = {
         "job_id": job_id,
@@ -1327,28 +1501,46 @@ def _spawn_background_job(args, timeout):
         "created_epoch": time.time(),
         "max_seconds": max_seconds,
         "pid": None,
+        "cli_pgid": None,
     }
     _save_job(state)
     job_path = _job_path(job_id)
-    log_path = job_path[:-5] + ".log"
+    log_path = _job_log_path(job_id)
     try:
-        proc = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "--run-job", job_path],
-            cwd=BRIDGE_DIR,
-            stdin=subprocess.DEVNULL,
-            stdout=open(log_path, "w"),
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        log_file = open(log_path, "w")
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--run-job", job_path],
+                cwd=BRIDGE_DIR,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        finally:
+            try:
+                log_file.close()
+            except Exception:
+                pass
     except Exception as e:
-        state["status"] = "error"
-        state["result"] = {"status": "error", "message": "无法启动后台任务进程: %s" % e}
-        state["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        state.pop("pid", None)
-        _save_job(state)
-        return state
-    state["pid"] = proc.pid
-    _save_job(state)
+        def _mark_spawn_error(cur):
+            if not cur or cur.get("status") in TERMINAL_JOB_STATUSES:
+                return None
+            cur["status"] = "error"
+            cur["result"] = {"status": "error", "message": "无法启动后台任务进程: %s" % e}
+            cur["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            cur["finished_epoch"] = time.time()
+            cur.pop("pid", None)
+            return cur
+        updated = _update_job(job_id, _mark_spawn_error)
+        return updated or state
+
+    def _set_parent_pid(cur):
+        if not cur or cur.get("status") != "queued":
+            return None
+        cur["pid"] = proc.pid
+        return cur
+    _update_job(job_id, _set_parent_pid)
     return {
         "status": "queued",
         "job_id": job_id,
@@ -1363,30 +1555,78 @@ def _spawn_background_job(args, timeout):
 
 def _run_job_worker(job_path):
     """Worker entry (--run-job): execute one queued job to completion."""
-    with open(job_path, encoding="utf-8") as f:
-        state = json.load(f)
-    if state.get("status") != "queued":
-        return  # cancelled or already handled
-    state["status"] = "running"
-    state["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    state["pid"] = os.getpid()
-    _save_job(state)
+    global _CURRENT_JOB_ID
     try:
-        result = execute_task(state["task_args"], int(state.get("max_seconds", 21600)))
-        result["job_id"] = state["job_id"]
-        result["background"] = True
-        txt = result.get("result")
-        if isinstance(txt, str) and len(txt) > 4000:
-            result["result"] = txt[:4000] + "\n…（后台回执截断，完整报告见 full_report_path）"
-        state["result"] = result
-        state["status"] = result.get("status", "done")
-    except Exception as e:
-        state["status"] = "error"
-        state["result"] = {"status": "error", "message": "后台任务异常: %s" % e}
-    state["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    state["finished_epoch"] = time.time()
-    state.pop("pid", None)
-    _save_job(state)
+        with open(job_path, encoding="utf-8") as f:
+            state = json.load(f)
+        job_id = _validate_job_id(state.get("job_id"))
+        if os.path.realpath(job_path) != os.path.realpath(_job_path(job_id)):
+            return
+    except Exception:
+        return
+
+    def _mark_running(cur):
+        if not cur or cur.get("status") != "queued":
+            return None
+        cur["status"] = "running"
+        cur["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        cur["pid"] = os.getpid()
+        return cur
+    st = _update_job(job_id, _mark_running)
+    if not st or st.get("status") != "running":
+        return  # cancelled or already handled
+
+    def _on_term(signum, frame):
+        _kill_active_cli_processes()
+        raise SystemExit(143)
+
+    prev_job_id = _CURRENT_JOB_ID
+    _CURRENT_JOB_ID = job_id
+    old_handler = None
+    handler_installed = False
+    try:
+        try:
+            old_handler = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _on_term)
+            handler_installed = True
+        except Exception:
+            pass
+        try:
+            max_seconds = int(st.get("max_seconds", 21600))
+        except (TypeError, ValueError):
+            max_seconds = 21600
+        max_seconds = max(60, min(max_seconds, 86400))
+        try:
+            result = execute_task(st["task_args"], max_seconds)
+            result["job_id"] = job_id
+            result["background"] = True
+            txt = result.get("result")
+            if isinstance(txt, str) and len(txt) > 4000:
+                result["result"] = txt[:4000] + "\n…（后台回执截断，完整报告见 full_report_path）"
+            finish_status = result.get("status", "done")
+            finish_result = result
+        except Exception as e:
+            finish_status = "error"
+            finish_result = {"status": "error", "message": "后台任务异常: %s" % e}
+
+        def _finish(cur):
+            if not cur or cur.get("status") in TERMINAL_JOB_STATUSES:
+                return None
+            cur["status"] = finish_status
+            cur["result"] = finish_result
+            cur["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            cur["finished_epoch"] = time.time()
+            cur.pop("pid", None)
+            cur.pop("cli_pgid", None)
+            return cur
+        _update_job(job_id, _finish)
+    finally:
+        _CURRENT_JOB_ID = prev_job_id
+        if handler_installed and old_handler is not None:
+            try:
+                signal.signal(signal.SIGTERM, old_handler)
+            except Exception:
+                pass
 
 
 def _job_summary(st, full=False):
@@ -1416,19 +1656,39 @@ def _job_summary(st, full=False):
 
 
 def _prune_old_jobs(max_age_days=7):
-    """Delete finished job files (and their logs) older than max_age_days to
-    keep jobs/ from growing without bound. Best-effort, never raises."""
+    """Delete terminal job files (and their logs) older than max_age_days to
+    keep jobs/ from growing without bound. Never deletes queued/running jobs.
+    Best-effort, never raises."""
     cutoff = time.time() - max_age_days * 86400
     try:
-        for fn in os.listdir(JOBS_DIR):
-            path = os.path.join(JOBS_DIR, fn)
-            try:
-                if os.path.getmtime(path) < cutoff:
-                    os.remove(path)
-            except Exception:
-                continue
+        filenames = list(os.listdir(JOBS_DIR))
     except Exception:
-        pass
+        return
+    for fn in filenames:
+        if not fn.endswith(".json"):
+            continue
+        job_id = fn[:-5]
+        try:
+            path = _job_path(job_id)
+            if os.path.getmtime(path) >= cutoff:
+                continue
+            st = _read_job_unlocked(path)
+            if not isinstance(st, dict):
+                continue
+            if st.get("status") not in TERMINAL_JOB_STATUSES:
+                continue
+            log_path = _job_log_path(job_id)
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            if os.path.exists(log_path):
+                try:
+                    os.remove(log_path)
+                except Exception:
+                    pass
+        except Exception:
+            continue
 
 
 def tool_poll_jobs(args):
@@ -1438,7 +1698,11 @@ def tool_poll_jobs(args):
         if not st:
             raise ValueError("job 不存在: %s" % job_id)
         return _job_summary(st, full=True)
-    last_n = min(int(args.get("last_n", 5)), 20)
+    try:
+        last_n = int(args.get("last_n", 5))
+    except (TypeError, ValueError):
+        last_n = 5
+    last_n = max(1, min(last_n, 20))
     if not os.path.isdir(JOBS_DIR):
         return {"jobs": [], "message": "暂无后台任务"}
     _prune_old_jobs()
@@ -1454,6 +1718,45 @@ def tool_poll_jobs(args):
     return {"jobs": jobs}
 
 
+def _pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _pid_is_bridge_worker(pid, job_id):
+    """Guard against PID reuse: only signal a live process whose command line
+    is this bridge's worker for the exact job_id."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 1 or pid == os.getpid() or not _pid_alive(pid):
+        return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-ww", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=5,
+            stdin=subprocess.DEVNULL,
+        )
+        cmdline = (proc.stdout or "").strip()
+    except Exception:
+        return False
+    return bool(cmdline) and "bridge_server.py" in cmdline and str(job_id) in cmdline
+
+
 def tool_cancel_job(args):
     job_id = args.get("job_id")
     if not job_id:
@@ -1464,18 +1767,49 @@ def tool_cancel_job(args):
     if st.get("status") not in ("queued", "running"):
         return {"status": st["status"], "message": "任务已结束，无需取消"}
     killed = False
-    if st.get("pid"):
+    pid = st.get("pid")
+    if pid and _pid_is_bridge_worker(pid, job_id):
+        pid = int(pid)
         try:
-            os.killpg(st["pid"], signal.SIGKILL)
+            os.kill(pid, signal.SIGTERM)
             killed = True
         except Exception:
-            pass
-    st["status"] = "cancelled"
-    st["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    st.pop("pid", None)
-    _save_job(st)
+            killed = False
+        if killed:
+            # give the worker's SIGTERM handler time to terminate its CLI tree
+            deadline = time.time() + 1.5
+            while time.time() < deadline:
+                if not _pid_alive(pid):
+                    break
+                time.sleep(0.05)
+            latest = _load_job(job_id) or st
+            cli_pgid = latest.get("cli_pgid") or st.get("cli_pgid")
+            if cli_pgid:
+                try:
+                    os.killpg(int(cli_pgid), signal.SIGKILL)
+                except Exception:
+                    pass
+            if _pid_alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+
+    def _mark_cancelled(cur):
+        if not cur or cur.get("status") not in ("queued", "running"):
+            return None
+        cur["status"] = "cancelled"
+        cur["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        cur["finished_epoch"] = time.time()
+        cur.pop("pid", None)
+        cur.pop("cli_pgid", None)
+        return cur
+    updated = _update_job(job_id, _mark_cancelled) or st
+    if updated.get("status") != "cancelled":
+        return {"status": updated.get("status"), "message": "任务已结束，无需取消"}
     return {"status": "cancelled", "killed_process": killed,
-            "job_id": job_id, "message": "已取消。已完成的部分输出见 %s" % _job_path(job_id)[:-5] + ".log"}
+            "job_id": job_id,
+            "message": "已取消。已完成的部分输出见 %s" % _job_log_path(job_id)}
 
 
 # -------------------------------------------------------------- dispatch ---
@@ -1484,6 +1818,7 @@ def execute_task(args, timeout):
     """Full pipeline shared by synchronous calls and background workers:
     slot routing, run with failure recovery, brief/full detail handling,
     report persistence and ledger append. Returns the result dict."""
+    started = time.time()
     repo_path = args["repo_path"]
     instruction = (args.get("instruction") or "").strip()
     prompt = compose_prompt(args["type"], instruction)
@@ -1494,6 +1829,7 @@ def execute_task(args, timeout):
     if executor not in ("codebuddy", "opencode"):
         raise ValueError("executor 只能是 codebuddy 或 opencode")
     model_arg = resolve_model(args.get("model")) if args.get("model") not in (None, "auto") else None
+    explicit_model = bool(model_arg)
     routed_by = None
     if executor == "opencode":
         if model_arg:
@@ -1506,9 +1842,11 @@ def execute_task(args, timeout):
             declared = "code" if args["type"] in ("write_code", "review_code") else "general"
             verdict = None
             if cfg.get("opencode_auto_classify", True):
+                classify_timeout = min(
+                    int(cfg.get("opencode_classify_timeout_seconds", 60)),
+                    max(timeout // 4, 20), timeout)
                 verdict = classify_slot(
-                    instruction, args["type"],
-                    min(int(cfg.get("opencode_classify_timeout_seconds", 60)), max(timeout // 4, 20)),
+                    instruction, args["type"], max(classify_timeout, 1),
                     repo_path)
             if verdict in ("code", "general", "free"):
                 if verdict == "free" and args["type"] in ("write_code", "review_code"):
@@ -1526,12 +1864,21 @@ def execute_task(args, timeout):
         model = model_arg
     resume = args.get("resume_session")
     detail = args.get("detail") or "auto"
-    result = run_task(prompt, repo_path, timeout, model=model, resume=resume,
-                      executor=executor)
+    elapsed = time.time() - started
+    remaining_budget = int(round(timeout - elapsed))
+    remaining_budget = max(remaining_budget, min(30, timeout))
+    remaining_budget = min(remaining_budget, timeout)
+    try:
+        result = run_task(prompt, repo_path, remaining_budget, model=model, resume=resume,
+                          executor=executor, explicit_model=explicit_model)
+    except TypeError as e:
+        # legacy monkeypatched run_task without the new explicit_model kwarg
+        if "explicit_model" not in str(e):
+            raise
+        result = run_task(prompt, repo_path, remaining_budget, model=model, resume=resume,
+                          executor=executor)
     if routed_by:
         result["routed_by"] = routed_by
-    if resumed := (resume and result.get("session_id")):
-        result["resumed_session"] = True
     # session chaining: always surface it so the planner can pass it back
     if result.get("session_id"):
         result["resume_session"] = result["session_id"]
@@ -1570,7 +1917,11 @@ def handle_call(name, args):
             executor0 = cfg0.get("executor", "codebuddy")
         if executor0 not in ("codebuddy", "opencode"):
             raise ValueError("executor 只能是 codebuddy 或 opencode")
-        timeout = min(int(args.get("timeout_seconds", 600)), 1800)
+        try:
+            timeout_raw = int(args.get("timeout_seconds", 600))
+        except (TypeError, ValueError):
+            timeout_raw = 600
+        timeout = max(30, min(timeout_raw, 1800))
         if args.get("background"):
             return _spawn_background_job(args, timeout)
         return execute_task(args, timeout)
@@ -1588,6 +1939,14 @@ def handle_call(name, args):
 
 
 def main():
+    def _emit(resp):
+        try:
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+            return True
+        except BrokenPipeError:
+            return False
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -1595,13 +1954,29 @@ def main():
         try:
             msg = json.loads(line)
         except Exception:
+            if not _emit({"jsonrpc": "2.0", "id": None,
+                          "error": {"code": -32700, "message": "Parse error"}}):
+                return  # client closed the stream; nothing left to serve
+            continue
+        if not isinstance(msg, dict):
+            if not _emit({"jsonrpc": "2.0", "id": None,
+                          "error": {"code": -32600, "message": "Invalid Request"}}):
+                return
             continue
         method = msg.get("method")
         req_id = msg.get("id")
         if req_id is None:
             continue  # notification
+        params = msg.get("params")
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            if not _emit({"jsonrpc": "2.0", "id": req_id,
+                          "error": {"code": -32600,
+                                    "message": "Invalid Request: params must be an object"}}):
+                return
+            continue
         if method == "initialize":
-            params = msg.get("params") or {}
             resp = {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1614,7 +1989,6 @@ def main():
         elif method == "tools/list":
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
         elif method == "tools/call":
-            params = msg.get("params") or {}
             try:
                 # MCP spec field is "arguments"; "args" kept as a legacy fallback
                 result = handle_call(params.get("name"),
@@ -1638,10 +2012,7 @@ def main():
                 "id": req_id,
                 "error": {"code": -32601, "message": "Method not found: %s" % method},
             }
-        try:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
-        except BrokenPipeError:
+        if not _emit(resp):
             return  # client closed the stream; nothing left to serve
 
 
