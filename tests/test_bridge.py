@@ -461,6 +461,45 @@ check("make_brief single long line capped",
       len(_brief) <= B.BRIEF_MAX_CHARS and "…" in _brief,
       (len(_brief), _brief[-40:]))
 
+# --- 16.5 v2.9.1: brief_max_chars default 400 + config override (100~4000) ---
+with open(B.CONFIG_PATH, "r", encoding="utf-8") as _cf:
+    _orig_cfg_text = _cf.read()
+_brief_default = B.make_brief("\n".join("结论%d：改动文件与验证结果 %s" % (i, "y" * 80)
+                                         for i in range(30)))
+check("make_brief default cap 400",
+      len(_brief_default) <= 400 and "完整报告见 full_report_path" in _brief_default,
+      (len(_brief_default), _brief_default[-40:]))
+check("default brief_max_chars is 400",
+      B.DEFAULT_CONFIG.get("brief_max_chars") == 400
+      and B.load_config().get("brief_max_chars") == 400,
+      B.load_config().get("brief_max_chars"))
+_cfg_over = json.loads(_orig_cfg_text)
+_cfg_over["brief_max_chars"] = 150
+with open(B.CONFIG_PATH, "w", encoding="utf-8") as _cf:
+    json.dump(_cfg_over, _cf, ensure_ascii=False, indent=2)
+_brief_cfg = B.make_brief("z" * 2000)
+check("configured brief_max_chars honored",
+      len(_brief_cfg) <= 150 and len(_brief_cfg) > 100 and "…" in _brief_cfg,
+      (len(_brief_cfg), _brief_cfg[-40:]))
+_cfg_over["brief_max_chars"] = 50
+with open(B.CONFIG_PATH, "w", encoding="utf-8") as _cf:
+    json.dump(_cfg_over, _cf, ensure_ascii=False, indent=2)
+check("brief_max_chars clamps low to 100", B.load_config().get("brief_max_chars") == 100,
+      B.load_config().get("brief_max_chars"))
+_cfg_over["brief_max_chars"] = 99999
+with open(B.CONFIG_PATH, "w", encoding="utf-8") as _cf:
+    json.dump(_cfg_over, _cf, ensure_ascii=False, indent=2)
+check("brief_max_chars clamps high to 4000", B.load_config().get("brief_max_chars") == 4000,
+      B.load_config().get("brief_max_chars"))
+_cfg_over["brief_max_chars"] = "bad"
+with open(B.CONFIG_PATH, "w", encoding="utf-8") as _cf:
+    json.dump(_cfg_over, _cf, ensure_ascii=False, indent=2)
+check("brief_max_chars invalid falls back to 400",
+      B.load_config().get("brief_max_chars") == 400,
+      B.load_config().get("brief_max_chars"))
+with open(B.CONFIG_PATH, "w", encoding="utf-8") as _cf:
+    _cf.write(_orig_cfg_text)
+
 # job_id path traversal rejected by both _validate_job_id and _job_path
 for _bad_id in ("../etc/passwd", "/tmp/x"):
     try:
@@ -667,7 +706,7 @@ B.RATE_LIMIT_MEMORY["opencode:diag-model"] = time.time() + 300
 _diag = B.handle_call("workbuddy_maintain", {"action": "diagnose"})
 _diag_cli = _diag.get("cli_binaries") or {}
 check("maintain diagnose version/executor",
-      _diag.get("version") == "2.9.0" and _diag.get("executor") in ("codebuddy", "opencode"),
+      _diag.get("version") == "2.9.1" and _diag.get("executor") in ("codebuddy", "opencode"),
       _diag)
 check("maintain diagnose CLI probe status",
       isinstance(_diag_cli.get("codebuddy"), dict)

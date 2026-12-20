@@ -18,7 +18,7 @@ Antigravity 通过 MCP 工具委派编码/审码任务，桥调用本机执行�
 - **模型别名归一化**：`ds` / `deepseek` / `dsv41flash` 等别名自动映射；opencode 下同一套别名对实时模型列表尾部匹配
 - **配置热加载**：改 `config.json` 即时生效，无需重启
 - **执行台账**：`LEDGER.md` 追加式记录每次执行（执行器/模型轨迹/状态/耗时/session），跨会话可查
-- **报告落盘**：完整结果存 `reports/<YYYYMMDD-HHMMSS>-<毫秒段>-<type>.md`（防同秒覆盖），回传按 `detail` 分级（brief ≤800 字，超长单行也截断 / full 全文）
+- **报告落盘**：完整结果存 `reports/<YYYYMMDD-HHMMSS>-<毫秒段>-<type>.md`（防同秒覆盖），回传按 `detail` 分级（brief 默认 ≤400 字，可用 `brief_max_chars` 配置 100~4000，超长单行也截断 / full 全文）
 - **误判防护**：长成功报告中的 429/SSL 字样不会触发错误的模型切换；超时结果不受错误文本影响
 
 ## 安装
@@ -61,7 +61,8 @@ git clone https://github.com/wsdbb72/antigravity-bridge.git
   "network_retries": 2,
   "network_backoff_seconds": [3, 8],
   "overload_retry_delay_seconds": 5,
-  "rate_limit_memory_minutes": 10
+  "rate_limit_memory_minutes": 10,
+  "brief_max_chars": 400
 }
 ```
 
@@ -81,4 +82,4 @@ E2E 脚本在调用期间保持 stdin 开启，复现 MCP 客户端（如 Antigr
 
 ## 版本
 
-v2.9.0
+v2.9.1

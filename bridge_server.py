@@ -44,7 +44,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.9.0"
+SERVER_VERSION = "2.9.1"
 CODEBUDDY_BIN = "codebuddy"
 # GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
 # be absent from PATH: fall back to the well-known install locations.
@@ -80,6 +80,8 @@ DEFAULT_CONFIG = {
     # background=true tasks run detached from the MCP call; this is their
     # wall-clock cap (RAID5/HDD servers with many small files can take hours)
     "background_max_seconds": 21600,
+    # brief summary cap (chars) returned to the planner; full report stays on disk
+    "brief_max_chars": 400,
 }
 
 RATE_LIMIT_HARD_SIGNS = ("rate limit", "rate-limit", "ratelimit", "429",
@@ -163,6 +165,11 @@ def load_config():
         pass
     if not isinstance(cfg["fallback_models"], list):
         cfg["fallback_models"] = list(DEFAULT_CONFIG["fallback_models"])
+    try:
+        brief_max = int(cfg.get("brief_max_chars", DEFAULT_CONFIG["brief_max_chars"]))
+    except (TypeError, ValueError):
+        brief_max = DEFAULT_CONFIG["brief_max_chars"]
+    cfg["brief_max_chars"] = max(100, min(4000, brief_max))
     return cfg
 
 
@@ -394,12 +401,22 @@ def compose_prompt(task_type, instruction):
 
 REPORTS_DIR = os.path.join(BRIDGE_DIR, "reports")
 
-BRIEF_MAX_CHARS = 800
+BRIEF_MAX_CHARS = 400
 BRIEF_MAX_LINES = 12
 
 
-def make_brief(text):
-    """Compact summary for the planning model: first lines only."""
+def _brief_limit():
+    try:
+        limit = int(load_config().get("brief_max_chars", BRIEF_MAX_CHARS))
+    except (TypeError, ValueError):
+        limit = BRIEF_MAX_CHARS
+    return max(100, min(4000, limit))
+
+
+def make_brief(text, max_chars=None):
+    """Compact summary for the planning model: first lines only, capped by
+    brief_max_chars (default 400, range 100~4000)."""
+    limit = _brief_limit() if max_chars is None else max(100, min(4000, int(max_chars)))
     text = (text or "").strip()
     lines = text.splitlines()
     brief_lines = []
@@ -407,16 +424,16 @@ def make_brief(text):
     for ln in lines[:BRIEF_MAX_LINES]:
         brief_lines.append(ln)
         used += len(ln) + 1
-        if used >= BRIEF_MAX_CHARS:
+        if used >= limit:
             break
     brief = "\n".join(brief_lines)
     truncated = len(brief) < len(text)
-    if len(brief) > BRIEF_MAX_CHARS:
+    if len(brief) > limit:
         truncated = True
     if truncated:
         hint = "\n…（已精简，完整报告见 full_report_path）"
-        if len(brief) + len(hint) > BRIEF_MAX_CHARS:
-            brief = brief[:max(BRIEF_MAX_CHARS - len(hint), 0)]
+        if len(brief) + len(hint) > limit:
+            brief = brief[:max(limit - len(hint), 0)]
         brief += hint
     return brief
 

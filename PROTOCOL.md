@@ -1,4 +1,4 @@
-# WorkBuddy Bridge（CLI 模式，v2.9.0）
+# WorkBuddy Bridge（CLI 模式，v2.9.1）
 
 Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，双执行器可选）
 
@@ -48,7 +48,7 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 
 | 环节 | 机制 |
 |---|---|
-| 回程瘦身 | `detail` 参数：`auto`（默认）= write_code/general 返回精简摘要（前 12 行/800 字，单行超长内容也强制截断并附省略提示），review_code 返回全文；可显式 brief/full 覆盖。完整报告始终落盘 `reports/<YYYYMMDD-HHMMSS>-<毫秒段>-<type>.md`（毫秒段防同秒覆盖），返回值带 `full_report_path` |
+| 回程瘦身 | `detail` 参数：`auto`（默认）= write_code/general 返回精简摘要（前 12 行且不超过 `brief_max_chars`，默认 400 字、可配 100~4000，单行超长内容也强制截断并附省略提示；优先保留核心结论、改动文件与验证结果），review_code 返回全文；可显式 brief/full 覆盖。完整报告始终落盘 `reports/<YYYYMMDD-HHMMSS>-<毫秒段>-<type>.md`（毫秒段防同秒覆盖），返回值带 `full_report_path` 供按需查阅 |
 | 去程省重复理解 | `resume_session` 参数：传上次返回的 session id，CLI 以 `-r` 续用会话，执行端保留项目上下文。续用尝试失败（会话失效等）自动降级为新会话重试，再走正常故障恢复 |
 | 会话链 | 返回值始终带 `resume_session`（= 本次 session_id），规划端直接透传给下一步即可 |
 | 报告纪律 | 三类任务的提示词模板均强制"结论先行 + 行数上限（20-25 行）+ 不粘贴大段代码" |
@@ -72,7 +72,8 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
   "network_retries": 2,
   "network_backoff_seconds": [3, 8],
   "overload_retry_delay_seconds": 5,
-  "rate_limit_memory_minutes": 10
+  "rate_limit_memory_minutes": 10,
+  "brief_max_chars": 400
 }
 ```
 
@@ -167,3 +168,4 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.8.1：全量审阅修复——① 超时任务的 `partial_output` 加 4000 字符上限（此前无上限，多话的 CLI 超时前可输出几十万字符直接灌进规划端上下文）；② `poll_jobs` 列表模式改为纯摘要（此前对已完成任务返回完整结果，5 条 ≈ 20k 字符/次），完整结果仅在指定 job_id 时返回；③ 超时提示文案不再硬编码 "(max 1800)"（对后台任务不适用），改为同时提示同步上限与后台模式；④ background spawn 预校验 executor（错值 fail fast，不再等到 worker 启动才报错）；⑤ poll 时自动清理 7 天前的已完结 job 文件。83 项回归全过
 - v2.8.2：回归测试补齐与安全加固——① `_classify` 对 `status=="timeout"` 始终优先返回 `timeout`（结果文本含 429/SSL 也不误判回退或写限流记忆）；② `run_task` 带 `resume_session` 超时直接保留 `partial_output`/`session_id`，不降级重跑；③ 显式 `model`（`explicit_model=True`）不被限流记忆静默跳过；④ `make_brief` 对超长单行也截断到 800 字以内并附省略提示；⑤ job_id 路径穿越拒绝（`_validate_job_id`/`_job_path` 抛 `ValueError`），job 状态更新加锁且终态不可被后到写入覆盖；⑥ `poll_jobs` 的 `last_n` 限制 1..20，清理旧 job 只删终态、保留 running；⑦ `set_models` 拒绝非列表 `fallback_models` 与 opencode `default_model="auto"`；⑧ MCP 入口非法 JSON 返回 `-32700`、非 dict JSON 返回 `-32600` 不崩溃。文档同步当前槽位/后台与报告命名
 - v2.9.0：三项增强——① 规避 contributor 需训练授权模型（opencode 尾部/模糊匹配默认过滤含 `contributor` 的模型，显式指定才尊重）+ 故障分类新增 `model_rejected`（识别 `400 Account.TrainingNotAllowed`、`allow paid endpoints that train`、`trains on request data`、model not found/unavailable 等），记入限流记忆冷却至少 3600s 并立即切换回退链；② 任务进行中追加新引导——`_run_once` 支持 `on_progress` 实时从 JSON/JSONL 捕获 session id，后台 worker 实时持久化 `session_id` 并记录 `cli_pgid`，`cancel_job` 返回 `session_id`/`resume_session`，新增 `workbuddy_steer_job`；③ 新增 `workbuddy_maintain`（`diagnose` / `reconcile_jobs` / `prune` / `clear_rate_limits`）。离线回归补齐至 126 项断言
+- v2.9.1：进一步压缩回程上下文——新增可配置项 `brief_max_chars`（默认 400，合法范围 100~4000，`load_config` 越界/非法值自动归一化回落到 400），`make_brief` 默认上限由 800 降为 400 字（保留前 12 行与核心结论/改动文件/验证结果，超限附省略提示），review_code 与 `full_report_path` 完整报告落盘行为不变。离线回归补充至 132 项断言（默认 400 截断、配置覆盖、100/4000 边界与非法值回落）

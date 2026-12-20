@@ -17,6 +17,7 @@
 ## 协作节奏
 - 默认同步阻塞调用：下发后等待即可，不要轮询、不要监控进度；`timeout_seconds` 默认 600、上限 1800——范围大的任务（整仓库评审、跑完整测试）直接传大超时，不要拆得过碎；收到 timeout 结果先加大超时重试一次，再考虑拆步（超时会保留部分输出与 `resume_session`）
 - 串行下发，每步结果审完再发下一步
+- 回传默认精简：write_code/general 只返回 ≤400 字摘要（`brief_max_chars` 可配 100~4000），保留核心结论、改动文件与验证结果；需要全文时用 `workbuddy_run_task(detail="full")` 或按返回值里的 `full_report_path` 查阅完整报告
 - **预计可能超过 20-30 分钟的长任务（大规模文件枚举/搜索、RAID 机械盘服务器、超长构建）必须加 `background: true`**：桥立即返回 `job_id` 不阻塞，任务独立进程继续跑（上限 6 小时，跨重启存活）；之后每 10-15 分钟用 `workbuddy_poll_jobs(job_id)` 查一次完整结果（不传 job_id 的列表模式只返回最近摘要，`last_n` 范围 1..20），等待期间可穿插其他步骤；中止用 `workbuddy_cancel_job`（取消为终态，不会被后到回执覆盖）
 - 同一项目连续多步：把上一步返回的 `resume_session` 传给下一步
 - **任务进行中用户追加新引导**：用 `workbuddy_steer_job(job_id, instruction)` 取消/续接后台任务并基于已捕获 session 用新指令续跑（返回新 `job_id`、`steered_from`、`resumed_session`），不要另起无关任务
