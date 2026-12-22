@@ -711,7 +711,7 @@ B.RATE_LIMIT_MEMORY["opencode:diag-model"] = time.time() + 300
 _diag = B.handle_call("workbuddy_maintain", {"action": "diagnose"})
 _diag_cli = _diag.get("cli_binaries") or {}
 check("maintain diagnose version/executor",
-      _diag.get("version") == "2.9.4" and _diag.get("executor") in ("codebuddy", "opencode"),
+      _diag.get("version") == "2.9.5" and _diag.get("executor") in ("codebuddy", "opencode"),
       _diag)
 check("maintain diagnose CLI probe status",
       isinstance(_diag_cli.get("codebuddy"), dict)
@@ -1083,8 +1083,8 @@ try:
     _pcl_cmd = _cap.get("cmd") or []
     _pcl_env = (_cap.get("kw") or {}).get("env") or {}
     _pcl_path = (_pcl_env.get("PATH") or "").split(os.pathsep)
-    check("pcl _run_once phanthy uses [pcl, opencode, run ...]",
-          _pcl_cmd[:4] == ["/fake/pcl", "opencode", "run", "--auto"]
+    check("pcl _run_once phanthy uses [pcl, opencode, run --standalone ...]",
+          _pcl_cmd[:5] == ["/fake/pcl", "opencode", "run", "--standalone", "--auto"]
           and "--archived" in _pcl_cmd
           and _pcl_cmd[_pcl_cmd.index("--format") + 1] == "json"
           and _pcl_cmd[_pcl_cmd.index("--model") + 1] == _P2
@@ -1098,8 +1098,9 @@ try:
     _cap.clear()
     _r_oc = B._run_once("hi", "/tmp", 60, model=_P1, executor="opencode")
     _oc_cmd = _cap.get("cmd") or []
-    check("pcl normal opencode still invokes opencode directly (no pcl env)",
+    check("pcl normal opencode still invokes opencode directly (no pcl env, no --standalone)",
           _oc_cmd[:2] == ["/fake/opencode", "run"]
+          and "--standalone" not in _oc_cmd
           and (_cap.get("kw") or {}).get("env") is None
           and _r_oc.get("status") == "done",
           (_oc_cmd, (_cap.get("kw") or {}).get("env")))
@@ -1124,10 +1125,63 @@ for _txt in ("Invalid model reference: phanthy_launcher_compatible/x",
              "pcl CLI not found. Install Phanthy Code Launcher",
              "Phanthy 未登录，请先登录",
              "积分不足 insufficient balance",
-             "HTTP 402 payment required"):
+             "HTTP 402 payment required",
+             "missing_or_expired_plan",
+             "免费用户不支持使用 CLI，请升级到付费套餐后重试。",
+             "provider.quota"):
     check("pcl classify model_rejected: " + _txt[:24],
           B._classify({"status": "error", "result": _txt}) == "model_rejected",
           B._classify({"status": "error", "result": _txt}))
+
+check("version SERVER_VERSION is 2.9.5", B.SERVER_VERSION == "2.9.5",
+      B.SERVER_VERSION)
+
+# free-plan 402 (Phanthy CLI) -> model_rejected cooldown + seamless fallback
+_prev_run_once_v295 = B._run_once
+B.RATE_LIMIT_MEMORY.clear()
+B.RATE_LIMIT_MEMORY["opencode:" + _P1] = time.time() + 600
+_plan_calls = []
+def _fake_plan_fb_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _plan_calls.append(model)
+    if model == _P2:
+        return {"status": "error", "duration_seconds": 1,
+                "result": "HTTP 402 missing_or_expired_plan: 免费用户不支持使用 CLI，"
+                          "请升级到付费套餐后重试。 provider.quota"}
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1,
+            "session_id": "ses_plan_fb"}
+B._run_once = _fake_plan_fb_once
+_t_plan = time.time()
+_r_plan = B.run_task("p", "/tmp", 100, model=_P1, fallback_chain=_PCHAIN,
+                     executor="opencode", explicit_model=False)
+check("pcl 402 missing_or_expired_plan -> fallback P2->P3",
+      _plan_calls == [_P2, _P3] and _r_plan.get("status") == "done"
+      and _r_plan.get("model") == _P3,
+      (_plan_calls, _r_plan))
+check("pcl 402 remembered cooldown >=3600s",
+      B.RATE_LIMIT_MEMORY.get("opencode:" + _P2, 0) >= _t_plan + 3599,
+      dict(B.RATE_LIMIT_MEMORY))
+
+# phanthy ECONNREFUSED: skip retries, fast-forward to next fallback model
+B.RATE_LIMIT_MEMORY.clear()
+B.RATE_LIMIT_MEMORY["opencode:" + _P1] = time.time() + 600
+_econ_calls = []
+def _fake_econ_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _econ_calls.append(model)
+    if model == _P2:
+        return {"status": "error", "duration_seconds": 1,
+                "result": "Error: connect ECONNREFUSED 127.0.0.1:4096"}
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1,
+            "session_id": "ses_econ_fb"}
+B._run_once = _fake_econ_once
+_r_econ = B.run_task("p", "/tmp", 100, model=_P1, fallback_chain=_PCHAIN,
+                     executor="opencode", explicit_model=False)
+check("pcl phanthy ECONNREFUSED fast-forwards P2->P3 without retries",
+      _econ_calls == [_P2, _P3] and _r_econ.get("status") == "done"
+      and _r_econ.get("model") == _P3,
+      (_econ_calls, _r_econ))
+
+B._run_once = _prev_run_once_v295
+B.RATE_LIMIT_MEMORY.clear()
 
 # pcl CLI not found / Invalid model reference auto-fallback to next model
 def _cool_v294(models, seconds):

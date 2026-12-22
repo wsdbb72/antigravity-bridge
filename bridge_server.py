@@ -44,7 +44,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.9.4"
+SERVER_VERSION = "2.9.5"
 CODEBUDDY_BIN = "codebuddy"
 # GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
 # be absent from PATH: fall back to the well-known install locations.
@@ -113,7 +113,8 @@ MODEL_REJECTED_SIGNS = (
     "not logged in to phanthy", "phanthy 未登录", "未登录",
     "insufficient balance", "insufficient credit", "insufficient quota",
     "积分不足", "余额不足", "402 payment required", "payment required",
-    "402",
+    "402", "missing_or_expired_plan", "免费用户不支持使用 cli",
+    "请升级到付费套餐", "provider.quota",
 )
 NETWORK_SIGNS = ("connection refused", "connection reset", "connection closed",
                  "econnrefused", "econnreset", "econnaborted", "epipe",
@@ -932,8 +933,11 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
             model = _normalize_phanthy_model(model)
             # pcl opencode ... launches opencode as a child: make sure the
             # usual per-user bin dirs are at the front of PATH.
-            cmd = [pcl_path, "opencode", "run", "--auto", "--archived",
-                   "--format", "json"]
+            # --standalone: do not attach to the machine-wide `opencode serve
+            # --service` daemon, which inherits neither the local proxy ports
+            # nor OPENCODE_CONFIG_CONTENT injected by pcl (causes ECONNREFUSED).
+            cmd = [pcl_path, "opencode", "run", "--standalone", "--auto",
+                   "--archived", "--format", "json"]
             popen_env = os.environ.copy()
             extra = [os.path.expanduser("~/.opencode/bin"),
                      os.path.expanduser("~/.local/bin")]
@@ -1478,6 +1482,16 @@ def run_task(prompt, repo_path, timeout, model=None, fallback_chain=None,
                 continue
             break
         if kind == "network":
+            # pcl/Phanthy ECONNREFUSED means the launched opencode could not
+            # reach its proxy/backend: don't burn retries on the same broken
+            # path, fast-forward to the next fallback model instead.
+            low_text = (result.get("result") or result.get("message") or "").lower()
+            if (executor == "opencode" and _is_phanthy_model(model)
+                    and "econnrefused" in low_text):
+                _remember_rate_limit(rl_key, result, ttl)
+                if _switch_fallback():
+                    continue
+                break
             if net_retries < max_net_retries:
                 delay = min(backoffs[min(net_retries, len(backoffs) - 1)], max(remaining - 20, 0))
                 net_retries += 1
