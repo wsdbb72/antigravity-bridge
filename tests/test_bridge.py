@@ -711,7 +711,7 @@ B.RATE_LIMIT_MEMORY["opencode:diag-model"] = time.time() + 300
 _diag = B.handle_call("workbuddy_maintain", {"action": "diagnose"})
 _diag_cli = _diag.get("cli_binaries") or {}
 check("maintain diagnose version/executor",
-      _diag.get("version") == "2.9.3" and _diag.get("executor") in ("codebuddy", "opencode"),
+      _diag.get("version") == "2.9.4" and _diag.get("executor") in ("codebuddy", "opencode"),
       _diag)
 check("maintain diagnose CLI probe status",
       isinstance(_diag_cli.get("codebuddy"), dict)
@@ -1026,6 +1026,192 @@ with open(_persist_path, "r", encoding="utf-8") as _rf:
 check("clear_rate_limits clears memory and rate_limits.json together",
       _clr_file.get("count") == 2 and B.RATE_LIMIT_MEMORY == {}
       and _clear_data == {}, (_clr_file, _clear_data))
+B.RATE_LIMIT_MEMORY.clear()
+
+# --- 23. v2.9.4: Phanthy Code Launcher (pcl) routing in opencode chain ---
+_P1 = "opencode/deepseek-v4.1-flash-free"
+_P2 = "phanthy_launcher_compatible/deepseek-v4.1-flash-1214"
+_P3 = "opencode-go/deepseek-v4.1-flash"
+_P4 = "phanthy_launcher_compatible/glm-5.3-flash"
+_P5 = "opencode-go/glm-5.3-flash"
+_PCHAIN = [_P2, _P3, _P4, _P5]
+
+check("pcl DEFAULT_CONFIG opencode default model",
+      B.DEFAULT_CONFIG.get("opencode_default_model") == _P1,
+      B.DEFAULT_CONFIG.get("opencode_default_model"))
+check("pcl DEFAULT_CONFIG opencode fallback chain (4 models)",
+      B.DEFAULT_CONFIG.get("opencode_fallback_models") == _PCHAIN,
+      B.DEFAULT_CONFIG.get("opencode_fallback_models"))
+check("pcl _is_phanthy_model phanthy_launcher id",
+      B._is_phanthy_model(_P2) and B._is_phanthy_model(_P4))
+check("pcl _is_phanthy_model pcl shorthand",
+      B._is_phanthy_model("pcl:deepseek-v4.1-flash-1214")
+      and B._is_phanthy_model("pcl:Phai-A1"))
+check("pcl _is_phanthy_model rejects normal opencode ids",
+      not B._is_phanthy_model(_P1) and not B._is_phanthy_model(_P3)
+      and not B._is_phanthy_model("pcl:"))
+check("pcl resolve pcl shorthand -> compatible/<name>",
+      B.resolve_opencode_model("pcl:deepseek-v4.1-flash-1214") == _P2
+      and B.resolve_opencode_model("pcl:glm-5.3-flash") == _P4,
+      (B.resolve_opencode_model("pcl:deepseek-v4.1-flash-1214"),
+       B.resolve_opencode_model("pcl:glm-5.3-flash")))
+check("pcl resolve phanthy_launcher full id passthrough",
+      B.resolve_opencode_model(_P2) == _P2
+      and B.resolve_opencode_model("phanthy_launcher_compatible/Phai-A1")
+      == "phanthy_launcher_compatible/Phai-A1")
+
+# _run_once command construction: phanthy -> pcl opencode, PATH augmented; normal -> opencode direct
+_cap = {}
+def _fake_pcl_popen(cmd, **kw):
+    _cap["cmd"] = list(cmd)
+    _cap["kw"] = dict(kw)
+    return FakeProc(ndjson)
+_prev_popen_v294 = B.subprocess.Popen
+_prev_run_once_before_real = B._run_once
+B._run_once = _REAL_RUN_ONCE
+_prev_pcl_bin = B._pcl_bin
+_prev_oc_bin = B._opencode_bin
+_prev_env_path = os.environ.get("PATH", "")
+B.subprocess.Popen = _fake_pcl_popen
+B._pcl_bin = lambda: "/fake/pcl"
+B._opencode_bin = lambda: "/fake/opencode"
+os.environ["PATH"] = "/usr/bin:/bin"
+try:
+    _r_pcl = B._run_once("hi", "/tmp", 60,
+                          model="pcl:deepseek-v4.1-flash-1214",
+                          executor="opencode")
+    _pcl_cmd = _cap.get("cmd") or []
+    _pcl_env = (_cap.get("kw") or {}).get("env") or {}
+    _pcl_path = (_pcl_env.get("PATH") or "").split(os.pathsep)
+    check("pcl _run_once phanthy uses [pcl, opencode, run ...]",
+          _pcl_cmd[:4] == ["/fake/pcl", "opencode", "run", "--auto"]
+          and "--archived" in _pcl_cmd
+          and _pcl_cmd[_pcl_cmd.index("--format") + 1] == "json"
+          and _pcl_cmd[_pcl_cmd.index("--model") + 1] == _P2
+          and _r_pcl.get("status") == "done",
+          (_pcl_cmd, _r_pcl))
+    check("pcl _run_once env PATH starts with opencode/local bins",
+          _pcl_path[:2] == [os.path.expanduser("~/.opencode/bin"),
+                            os.path.expanduser("~/.local/bin")]
+          and "/usr/bin" in _pcl_path,
+          _pcl_path)
+    _cap.clear()
+    _r_oc = B._run_once("hi", "/tmp", 60, model=_P1, executor="opencode")
+    _oc_cmd = _cap.get("cmd") or []
+    check("pcl normal opencode still invokes opencode directly (no pcl env)",
+          _oc_cmd[:2] == ["/fake/opencode", "run"]
+          and (_cap.get("kw") or {}).get("env") is None
+          and _r_oc.get("status") == "done",
+          (_oc_cmd, (_cap.get("kw") or {}).get("env")))
+    # missing pcl binary surfaces pcl CLI not found error
+    _cap.clear()
+    B._pcl_bin = lambda: None
+    _r_nopcl = B._run_once("hi", "/tmp", 60, model=_P2, executor="opencode")
+    check("pcl _run_once missing pcl -> error pcl CLI not found",
+          _r_nopcl.get("status") == "error"
+          and "pcl cli not found" in (_r_nopcl.get("message") or "").lower()
+          and not _cap,
+          _r_nopcl)
+finally:
+    os.environ["PATH"] = _prev_env_path
+    B.subprocess.Popen = _prev_popen_v294
+    B._run_once = _prev_run_once_before_real
+    B._pcl_bin = _prev_pcl_bin
+    B._opencode_bin = _prev_oc_bin
+
+# model_rejected classification for pcl/phanthy failure texts
+for _txt in ("Invalid model reference: phanthy_launcher_compatible/x",
+             "pcl CLI not found. Install Phanthy Code Launcher",
+             "Phanthy 未登录，请先登录",
+             "积分不足 insufficient balance",
+             "HTTP 402 payment required"):
+    check("pcl classify model_rejected: " + _txt[:24],
+          B._classify({"status": "error", "result": _txt}) == "model_rejected",
+          B._classify({"status": "error", "result": _txt}))
+
+# pcl CLI not found / Invalid model reference auto-fallback to next model
+def _cool_v294(models, seconds):
+    for _m in models:
+        B._remember_rate_limit("opencode:" + _m, {"result": "rate limit exceeded"}, seconds)
+
+_prev_run_once_v294 = B._run_once
+B.RATE_LIMIT_MEMORY.clear()
+_cool_v294([_P1], 600)
+_fb_calls = []
+def _fake_pcl_fb_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _fb_calls.append(model)
+    if model == _P2:
+        return {"status": "error", "result": "pcl CLI not found. Install Phanthy Code Launcher.",
+                "duration_seconds": 1}
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1,
+            "session_id": "ses_pcl_fb"}
+B._run_once = _fake_pcl_fb_once
+_r_pcl_fb = B.run_task("p", "/tmp", 100, model=_P1, fallback_chain=_PCHAIN,
+                       executor="opencode", explicit_model=False)
+check("pcl CLI not found -> model_rejected auto fallback to next (P2->P3)",
+      _fb_calls == [_P2, _P3] and _r_pcl_fb.get("status") == "done"
+      and _r_pcl_fb.get("model") == _P3,
+      (_fb_calls, _r_pcl_fb))
+B.RATE_LIMIT_MEMORY.clear()
+_cool_v294([_P1, _P2, _P3], 600)
+_fb_calls.clear()
+def _fake_invalid_ref_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _fb_calls.append(model)
+    if model == _P4:
+        return {"status": "error", "result": "Invalid model reference: phanthy_launcher_compatible/glm-5.3-flash",
+                "duration_seconds": 1}
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1,
+            "session_id": "ses_pcl_fb2"}
+B._run_once = _fake_invalid_ref_once
+_r_pcl_fb2 = B.run_task("p", "/tmp", 100, model=_P1, fallback_chain=_PCHAIN,
+                        executor="opencode", explicit_model=False)
+check("pcl Invalid model reference -> model_rejected auto fallback to next (P4->P5)",
+      _fb_calls == [_P4, _P5] and _r_pcl_fb2.get("status") == "done"
+      and _r_pcl_fb2.get("model") == _P5,
+      (_fb_calls, _r_pcl_fb2))
+B.RATE_LIMIT_MEMORY.clear()
+
+# full 5-level chain: skip cooling prefixes, then auto switch back on expiry
+_seen_v294 = []
+def _fake_chain_once(prompt, repo, timeout, model, resume=None, executor="codebuddy"):
+    _seen_v294.append(model)
+    return {"status": "done", "result": "ok 完成", "duration_seconds": 1,
+            "session_id": "ses_chain"}
+B._run_once = _fake_chain_once
+
+for _cooled, _expected in (
+    ([_P1], [_P2]),
+    ([_P1, _P2], [_P3]),
+    ([_P1, _P2, _P3], [_P4]),
+    ([_P1, _P2, _P3, _P4], [_P5]),
+):
+    B.RATE_LIMIT_MEMORY.clear()
+    _cool_v294(_cooled, 600)
+    _seen_v294.clear()
+    B.run_task("p", "/tmp", 100, model=_P1, fallback_chain=_PCHAIN,
+               executor="opencode", explicit_model=False)
+    check("pcl 5-level skip %d cooling -> %s" % (len(_cooled), _expected[0]),
+          _seen_v294 == _expected, (_cooled, _seen_v294))
+
+# any higher-priority expiry switches back immediately (P2 before P5, then P1 top)
+B.RATE_LIMIT_MEMORY.clear()
+_cool_v294([_P1, _P2, _P3, _P4], 600)
+_seen_v294.clear()
+B.run_task("p", "/tmp", 100, model=_P1, fallback_chain=_PCHAIN,
+           executor="opencode", explicit_model=False)
+check("pcl all higher cooling -> P5", _seen_v294 == [_P5], _seen_v294)
+B.RATE_LIMIT_MEMORY["opencode:" + _P2] = time.time() - 1
+_seen_v294.clear()
+B.run_task("p", "/tmp", 100, model=_P1, fallback_chain=_PCHAIN,
+           executor="opencode", explicit_model=False)
+check("pcl P2 expiry -> immediate switch back to P2", _seen_v294 == [_P2], _seen_v294)
+B.RATE_LIMIT_MEMORY["opencode:" + _P1] = time.time() - 1
+_seen_v294.clear()
+B.run_task("p", "/tmp", 100, model=_P1, fallback_chain=_PCHAIN,
+           executor="opencode", explicit_model=False)
+check("pcl P1 expiry -> immediate switch back to top P1", _seen_v294 == [_P1], _seen_v294)
+
+B._run_once = _prev_run_once_v294
 B.RATE_LIMIT_MEMORY.clear()
 
 print("\nPASS %d / FAIL %d" % (len(PASS), len(FAIL)))

@@ -1,4 +1,4 @@
-# WorkBuddy Bridge（CLI 模式，v2.9.3）
+# WorkBuddy Bridge（CLI 模式，v2.9.4）
 
 Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，双执行器可选）
 
@@ -9,6 +9,7 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 - 默认在 `repo_path` 下同步执行（codebuddy: `-p "<提示词>" -y --output-format json`；opencode: `run --auto --archived --format json`），CLI 完毕后结果随工具调用直接返回——无轮询、无信箱
 - `background` 为可选布尔参数（默认 `false`）：传 `true` 时不阻塞本次调用，立即返回 `{status:"queued", job_id}`，任务交给分离 worker 进程在后台执行（上限 `background_max_seconds`，默认 6 小时，跨桥/Antigravity 重启存活）；之后用 `workbuddy_poll_jobs` 查询、`workbuddy_cancel_job` 中止。适合预计超过 20-30 分钟的大规模枚举/搜索/构建等长任务
 - 运行中/已结束的后台任务如需追加新引导，用 `workbuddy_steer_job(job_id, instruction, timeout_seconds?, model?, background?)`：对 `queued`/`running` 任务先安全取消并取回已捕获的 `session_id`，对终态任务直接复用其 session，再以原任务的 `type`、`repo_path`、`executor` 和拼接后的新指令启动续跑任务（默认后台，返回新 `job_id`、`steered_from`、`resumed_session`；`background=false` 同步执行）
+- **Phanthy Code Launcher（pcl）接入（v2.9.4）**：`phanthy_launcher_*` 模型（如 `phanthy_launcher_compatible/deepseek-v4.1-flash-1214`、`phanthy_launcher_compatible/glm-5.3-flash`）由 `pcl opencode run --auto --archived --format json ...` 启动，子进程 `PATH` 强制前置 `~/.opencode/bin` 与 `~/.local/bin`；也支持 `pcl:<name>` 简写归一化为 `phanthy_launcher_compatible/<name>`。普通 `opencode/*`、`opencode-go/*` 仍直接调用 `opencode run`，不增加启动开销；`DEFAULT_CONFIG`/本机默认 5 级优先级链为：`opencode/deepseek-v4.1-flash-free` → `phanthy_launcher_compatible/deepseek-v4.1-flash-1214` → `opencode-go/deepseek-v4.1-flash` → `phanthy_launcher_compatible/glm-5.3-flash` → `opencode-go/glm-5.3-flash`（`general` 槽仍为 `opencode-go/hy4-flash`）
 - 运维排障用 `workbuddy_maintain(action)`：`diagnose`（版本、executor、CLI 二进制存在且可执行探测、近期限流、活跃/僵尸 job 计数、`jobs/` 与 `reports/` 文件数/字节数）、`reconcile_jobs`（回收超过 15 秒且 PID 已死/身份不匹配的 `queued`/`running` 僵尸任务为 `status="error"`、`error="worker_exited_unexpectedly"`）、`prune`（清理 7 天前终态 job，以及超过 14 天且超出最新 200 份的历史报告）、`clear_rate_limits`（同步清空内存与 `rate_limits.json` 并返回清理条数）
 - 任务提示词按 type 模板生成（write_code → 实现+自验证；review_code → 分级评审报告；general → 自由执行）
 - `model` 为可选参数，按执行器各自的别名表解析，不传则用该执行器配置的默认模型；codebuddy 显式传入的模型不受限流记忆跳过；opencode 开启 `opencode_prefer_free_when_available`（默认 `true`）时，即使显式传 `opencode-go/deepseek-v4.1-flash`，只要 free 未冷却也会先尝试 `opencode/deepseek-v4.1-flash-free`，free 429 时无缝回退 ds4.1 并保留 `resume_session`
@@ -24,7 +25,7 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 
 | 故障类型 | 识别特征 | 恢复策略 |
 |---|---|---|
-| 模型被拒/不可用 | 400 `Account.TrainingNotAllowed`、`allow paid endpoints that train`、`trains on request data`、model not found/unavailable 等 | 记入限流记忆（冷却至少 3600 秒），立即沿**回退链**换下一个模型重试；缺省解析 opencode 模型时过滤 `contributor` 模型（显式传入才使用） |
+| 模型被拒/不可用 | 400 `Account.TrainingNotAllowed`、`allow paid endpoints that train`、`trains on request data`、model not found/unavailable、`Invalid model reference`、`pcl CLI not found`、Phanthy 未登录/积分不足/402 等 | 记入限流记忆（冷却至少 3600 秒），立即沿**回退链**换下一个模型重试；缺省解析 opencode 模型时过滤 `contributor` 模型（显式传入才使用）；`pcl` 缺失可无缝回退到下一级非 Phanthy 模型 |
 | 硬限流（额度/频率） | 429 / 限流 / quota / 使用量已超出（含 exit 0 的错误文本） | 沿**回退链**逐个换模型立即重试 |
 | 软过载（瞬时） | overloaded / busy / 过载 / 繁忙 | 同模型延迟 5s 重试一次，仍失败再沿链换 |
 | 本机网络抖动 | connection refused/reset、DNS、fetch failed、ETIMEDOUT 等 | **同模型**退避重试（3s/8s）；重试预算耗尽后**继续沿链换模型**（不同模型不同后端） |
@@ -33,7 +34,7 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 | 超时 | 时间预算耗尽（`status=="timeout"` 优先于错误文本） | 返回 timeout 并给出拆步建议；即使结果文本提到 429/SSL 也不误判为限流/网络 |
 
 - **限流记忆（v2.9.3 跨进程共享）**：到期时刻原子写入同目录 `rate_limits.json`（已加入 `.gitignore`），MCP 主进程与所有 `background=true` 独立 worker 共享精准到期时刻，读取时自动清除过期条目，`workbuddy_maintain(action="clear_rate_limits")` 同步清空文件；无可用重置时间时回退 TTL（默认 10 分钟，模型被拒至少 60 分钟），解析相对冷却字段 `retryAfterMs`/`retry_after_ms`（毫秒）与 `retryAfter`/`retry_after`/`Retry-After`（秒）并限制在 5 秒~86400 秒
-- **opencode 自动切回高优先级模型**：候选链按 `opencode_default_model` → `opencode_fallback_models` 优先级排序（默认 free → ds4.1 → glm），跳过整条链中所有仍在冷却的模型，选中第一个未冷却者；全部冷却时选最早到期者诚实尝试；任何模型冷却到期后，下一次调用或重试循环下一轮都会立刻切回最高优先级，不黏在低优先级回退模型；`opencode_prefer_free_when_available` 默认 `true`，目标为 ds4.1 且 free 可用时自动优先 free 并把 ds4.1 放在回退链首位
+- **opencode 自动切回高优先级模型（v2.9.4 五级链）**：候选链按 `opencode_default_model` → `opencode_fallback_models` 优先级排序（默认 free → Phanthy ds4.1-1214 → opencode-go ds4.1 → Phanthy glm-5.3-flash → opencode-go glm-5.3-flash），跳过整条链中所有仍在冷却的模型，选中第一个未冷却者；全部冷却时选最早到期者诚实尝试；任何模型冷却到期后，下一次调用或重试循环下一轮都会立刻切回最高优先级，不黏在低优先级回退模型；`opencode_prefer_free_when_available` 默认 `true`，目标为 ds4.1 且 free 可用时自动优先 free 并把 ds4.1 放在回退链首位
 - 时间预算耗尽或 CLI 超时直接返回 timeout，不降级重跑；保留 `partial_output`、`session_id` 与 `resume_session` 供续用
 - 所有恢复尝试共享 `timeout_seconds` 总预算；返回值带 `attempts`（每次模型/状态/分类/耗时）与 `recovery` 汇总
 
@@ -64,7 +65,12 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
   "default_model": "deepseek-v4.1-flash",
   "fallback_models": ["glm-5.3-flash", "kimi-k3"],
   "opencode_default_model": "opencode/deepseek-v4.1-flash-free",
-  "opencode_fallback_models": ["opencode-go/deepseek-v4.1-flash", "opencode-go/glm-5.3-flash"],
+  "opencode_fallback_models": [
+    "phanthy_launcher_compatible/deepseek-v4.1-flash-1214",
+    "opencode-go/deepseek-v4.1-flash",
+    "phanthy_launcher_compatible/glm-5.3-flash",
+    "opencode-go/glm-5.3-flash"
+  ],
   "opencode_model_slots": {
     "code": "opencode/deepseek-v4.1-flash-free",
     "general": "opencode-go/hy4-flash",
@@ -112,10 +118,10 @@ Antigravity（规划端）⇄ MCP 桥 ⇄ **编码执行器 CLI**（headless，�
 
 | | codebuddy | opencode |
 |---|---|---|
-| 命令 | `codebuddy -p <prompt> -y --output-format json [--model] [-r <session>]` | `opencode run --auto --archived --format json [--model provider/model] [--session ses_x] <prompt>` |
+| 命令 | `codebuddy -p <prompt> -y --output-format json [--model] [-r <session>]` | `opencode run --auto --archived --format json [--model provider/model] [--session ses_x] <prompt>`；`phanthy_launcher_*` 模型改用 `pcl opencode run ...`（PATH 前置 `~/.opencode/bin`、`~/.local/bin`） |
 | 输出 | JSON 事件数组，取最终 result 事件 | NDJSON 事件流，递归提取 `text` 值与 `sessionID` |
 | 模型格式 | 官方 ID（见别名表） | `provider/model`（opencode-go/deepseek-v4.1-flash 等） |
-| 别名 | 全部口语别名（ds/glm/kimi/...） | **同一套别名复用**：先按 codebuddy 别名表归一化，再对 `opencode models` 实时列表做尾部匹配；另有 provider 别名（claude→anthropic/...）；已含 `/` 的字符串原样透传 |
+| 别名 | 全部口语别名（ds/glm/kimi/...） | **同一套别名复用**：先按 codebuddy 别名表归一化，再对 `opencode models` 实时列表做尾部匹配；另有 provider 别名（claude→anthropic/...）；已含 `/` 的字符串原样透传；`phanthy_launcher_*` 与 `pcl:<name>` 直接放行/归一化 |
 | 默认模型 | `default_model` | `opencode_default_model` |
 | 回退链 | `fallback_models` | `opencode_fallback_models` |
 | 会话续用 | `-r <session_id>` | `--session <session_id>` |
@@ -173,3 +179,4 @@ opencode 模型列表每 5 分钟缓存一次（来自 `opencode models` 实时�
 - v2.9.1：进一步压缩回程上下文——新增可配置项 `brief_max_chars`（默认 400，合法范围 100~4000，`load_config` 越界/非法值自动归一化回落到 400），`make_brief` 默认上限由 800 降为 400 字（保留前 12 行与核心结论/改动文件/验证结果，超限附省略提示），review_code 与 `full_report_path` 完整报告落盘行为不变。离线回归补充至 132 项断言（默认 400 截断、配置覆盖、100/4000 边界与非法值回落）
 - v2.9.2：修复多对话/并行调用共享单 stdio 桥进程时的串行队头阻塞与 MCP 31m40s 超时问题——`main()` 将 `tools/call` 分发至独立工作线程并发执行，`_emit()` 加 stdout 写锁，`RATE_LIMIT_MEMORY`/`_OPENCODE_MODELS_CACHE` 加 `_STATE_LOCK`；新增 MCP `notifications/cancelled` 取消传播，客户端超时或取消时立即置位请求级取消事件并终止对应 CLI 子进程树，避免孤儿任务继续占用资源。离线回归补充至 134 项断言
 - v2.9.3：限流恢复后自动切回与跨进程记忆——① `parse_rate_limit_reset` 新增解析 OpenCode 429 相对冷却字段 `retryAfterMs`/`retry_after_ms`（毫秒）与 `retryAfter`/`retry_after`/`Retry-After`（秒），限制 5~86400 秒返回 `now+seconds` 墙钟到期时间戳；② 新增 `RATE_LIMITS_PATH`（默认 `rate_limits.json`，`clear_rate_limits` 同步清空），`_load_rate_limits`/`_save_rate_limits` 以 `_STATE_LOCK` + 临时文件原子替换共享到期时刻给 MCP 主进程与后台 worker，读取自动清除过期条目；③ `run_task`（opencode）按 `opencode_default_model`→`opencode_fallback_models` 构造候选链并跳过所有仍在冷却的模型，全部冷却时选最早到期者，冷却到期后下次调用/重试下一轮立刻切回最高优先级；新增 `opencode_prefer_free_when_available`（默认 `True`），目标为 ds4.1 且 free 可用时自动优先 free 并将 ds4.1 置于回退链首位，free 再次 429 无缝回退并保留 `resume_session`。离线回归补充至 148 项断言
+- v2.9.4：Phanthy Code Launcher（pcl）接入 opencode 路由与回退链——① 新增 `_pcl_bin()`（`shutil.which("pcl")` + `~/.local/bin/pcl` / `~/.local/share/node/bin/pcl`）、`_is_phanthy_model()`（`phanthy_launcher_*` 或 `pcl:` 简写）与 `_normalize_phanthy_model()`（`pcl:<name>` → `phanthy_launcher_compatible/<name>`）；`_run_once` 对 Phanthy 模型改用 `[pcl, "opencode", "run", "--auto", "--archived", "--format", "json", ...]` 并把 `~/.opencode/bin`、`~/.local/bin` 前置到子进程 `PATH`，普通 `opencode/*`、`opencode-go/*` 仍直连 `opencode`；`resolve_opencode_model` 对 Phanthy/`pcl:` 直接放行；② `_classify` 将 `Invalid model reference`、`pcl CLI not found`、Phanthy 未登录/积分不足/402 等归为 `model_rejected`，触发冷却记忆并自动回退下一级；③ 默认 5 级优先级链为 `opencode/deepseek-v4.1-flash-free` → `phanthy_launcher_compatible/deepseek-v4.1-flash-1214` → `opencode-go/deepseek-v4.1-flash` → `phanthy_launcher_compatible/glm-5.3-flash` → `opencode-go/glm-5.3-flash`，多级冷却跳过与到期自动切回完整生效（`general` 槽保持 `opencode-go/hy4-flash`）；`SERVER_VERSION = "2.9.4"`，离线回归补充至 173 项断言

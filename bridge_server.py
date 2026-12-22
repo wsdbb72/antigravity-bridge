@@ -44,7 +44,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_VERSION = "2.9.3"
+SERVER_VERSION = "2.9.4"
 CODEBUDDY_BIN = "codebuddy"
 # GUI launchers (Antigravity) do not source ~/.zshrc, so the install dirs may
 # be absent from PATH: fall back to the well-known install locations.
@@ -54,6 +54,11 @@ CODEBUDDY_FALLBACK_BINS = (
 )
 OPENCODE_BIN = "opencode"
 OPENCODE_FALLBACK_BIN = os.path.expanduser("~/.opencode/bin/opencode")
+PCL_BIN = "pcl"
+PCL_FALLBACK_BINS = (
+    os.path.expanduser("~/.local/bin/pcl"),
+    os.path.expanduser("~/.local/share/node/bin/pcl"),
+)
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BRIDGE_DIR, "config.json")
 LEDGER_PATH = os.path.join(BRIDGE_DIR, "LEDGER.md")
@@ -65,8 +70,13 @@ DEFAULT_CONFIG = {
     "default_model": "deepseek-v4.1-flash",
     "fallback_models": ["glm-5.3-flash", "kimi-k3"],
     # opencode has its own model namespace (provider/model); per-executor defaults
-    "opencode_default_model": None,
-    "opencode_fallback_models": [],
+    "opencode_default_model": "opencode/deepseek-v4.1-flash-free",
+    "opencode_fallback_models": [
+        "phanthy_launcher_compatible/deepseek-v4.1-flash-1214",
+        "opencode-go/deepseek-v4.1-flash",
+        "phanthy_launcher_compatible/glm-5.3-flash",
+        "opencode-go/glm-5.3-flash",
+    ],
     # opencode task-slot routing: code = write_code/review_code, general = the rest,
     # free = zero-cost models reachable via model="free"
     "opencode_model_slots": {},
@@ -98,6 +108,12 @@ MODEL_REJECTED_SIGNS = (
     "trains on request data",
     "model not found", "model_not_found", "model unavailable",
     "model is not available", "unknown model",
+    "invalid model reference", "pcl cli not found",
+    "phanthy_launcher", "phanthy launcher", "phanthy",
+    "not logged in to phanthy", "phanthy 未登录", "未登录",
+    "insufficient balance", "insufficient credit", "insufficient quota",
+    "积分不足", "余额不足", "402 payment required", "payment required",
+    "402",
 )
 NETWORK_SIGNS = ("connection refused", "connection reset", "connection closed",
                  "econnrefused", "econnreset", "econnaborted", "epipe",
@@ -430,6 +446,44 @@ def _opencode_bin():
     return None
 
 
+def _pcl_bin():
+    """Locate the Phanthy Code Launcher CLI (`pcl`), including install dirs
+    absent from a GUI app's PATH (mirrors _opencode_bin)."""
+    found = shutil.which(PCL_BIN)
+    if found:
+        return found
+    for cand in PCL_FALLBACK_BINS:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _normalize_phanthy_model(model):
+    """Normalize `pcl:<name>` shorthand to the Phanthy provider/model id.
+    Full `phanthy_launcher_*` ids and other model strings pass through."""
+    if not isinstance(model, str):
+        return model
+    m = model.strip()
+    if m.lower().startswith("pcl:"):
+        name = m[4:].strip()
+        if not name:
+            return m
+        if name.lower().startswith("phanthy_launcher_"):
+            return name
+        return "phanthy_launcher_compatible/" + name
+    return m
+
+
+def _is_phanthy_model(model):
+    """True for Phanthy model ids (`phanthy_launcher_*`) and `pcl:<name>`."""
+    if not isinstance(model, str):
+        return False
+    m = model.strip()
+    if m.lower().startswith("pcl:"):
+        return bool(m[4:].strip())
+    return m.lower().startswith("phanthy_launcher_")
+
+
 def _opencode_models():
     """Live list of available opencode models (provider/model ids), cached 5 min.
     `opencode models` prints one provider/model id per line (no --format json
@@ -490,6 +544,8 @@ def resolve_opencode_model(model):
     if not model:
         return None
     m = model.strip()
+    if _is_phanthy_model(m):
+        return _normalize_phanthy_model(m)
     if "/" in m:
         return m
     n = m.translate(_NORM_TRANS).lower()
@@ -863,16 +919,37 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
             "duration_seconds": 0,
             "message": "Request cancelled by MCP client.",
         }
+    popen_env = None
+    phanthy_model = executor == "opencode" and _is_phanthy_model(model)
     if executor == "opencode":
-        bin_path = _opencode_bin()
-        if not bin_path:
-            return {
-                "status": "error",
-                "message": "opencode CLI not found. Install: curl -fsSL https://opencode.ai/install | bash",
-            }
-        # --auto: approve permissions (headless); --archived: keep scripted
-        # runs out of the interactive session list; --format json: NDJSON events
-        cmd = [bin_path, "run", "--auto", "--archived", "--format", "json"]
+        if phanthy_model:
+            pcl_path = _pcl_bin()
+            if not pcl_path:
+                return {
+                    "status": "error",
+                    "message": "pcl CLI not found. Install Phanthy Code Launcher and ensure `pcl` is on PATH.",
+                }
+            model = _normalize_phanthy_model(model)
+            # pcl opencode ... launches opencode as a child: make sure the
+            # usual per-user bin dirs are at the front of PATH.
+            cmd = [pcl_path, "opencode", "run", "--auto", "--archived",
+                   "--format", "json"]
+            popen_env = os.environ.copy()
+            extra = [os.path.expanduser("~/.opencode/bin"),
+                     os.path.expanduser("~/.local/bin")]
+            rest = [p for p in (popen_env.get("PATH") or "").split(os.pathsep)
+                    if p and p not in extra]
+            popen_env["PATH"] = os.pathsep.join(extra + rest)
+        else:
+            bin_path = _opencode_bin()
+            if not bin_path:
+                return {
+                    "status": "error",
+                    "message": "opencode CLI not found. Install: curl -fsSL https://opencode.ai/install | bash",
+                }
+            # --auto: approve permissions (headless); --archived: keep scripted
+            # runs out of the interactive session list; --format json: NDJSON events
+            cmd = [bin_path, "run", "--auto", "--archived", "--format", "json"]
         if model:
             cmd += ["--model", model]
         if resume:
@@ -898,6 +975,7 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
             # (opencode run) may block on the inherited stdin waiting for EOF
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=popen_env,
             text=True,
             start_new_session=True,  # own process group: allows killing the whole tree
         )
@@ -1034,12 +1112,14 @@ def _run_once(prompt, repo_path, timeout, model, resume=None, executor="codebudd
 
     result_text, is_error, session_id = _parse_output(
         out, err, proc.returncode, executor=executor, lenient=False)
+    if (is_error or proc.returncode != 0) and err and err not in result_text:
+        result_text = (result_text + "\n" + err).strip() if result_text and result_text != "(no output)" else err
 
     # auth prompt can surface on stderr when JSON parsing fails entirely;
     # only trust auth keywords on error exits or short outputs, otherwise a
     # successful task that merely reads/mentions auth strings in source code
     # (e.g. "/login", "unauthorized") would be misreported as auth_required.
-    if is_error or proc.returncode != 0 or len(result_text) < 400:
+    if (is_error or proc.returncode != 0 or len(result_text) < 400) and not phanthy_model:
         combined = (result_text + "\n" + err).lower()
         auth_signs = ("authentication required", "/login", "not authenticated",
                       "not logged in", "api key required", "no api key",
